@@ -1,56 +1,46 @@
 # Tornado
 
-⚠️ This repository is no longer actively maintained. I’m now focusing on a newer BitTorrent client: [bitrev](https://github.com/fraidev/bitrev).
+A BitTorrent client and download manager for Mac OS X, written in OCaml. It has a native
+Cocoa application and a command line. It is developed on Mac OS X 10.6.8 on PowerPC.
 
-Tornado is a BitTorrent client written entirely in OCaml.
+- torrents and magnet links; HTTP and UDP trackers, DHT, peer exchange
+- http, https and ftp downloads, over several connections when the server allows it
+- files larger than 4 GB, also on 32-bit machines
+- downloads continue after a pause, a quit, a crash or a restart of the computer
+- speed limits, seeding up to a chosen ratio
+- needs only libcurl, and [camlkit](https://github.com/dboris/camlkit) for the application
 
-[![asciicast](https://asciinema.org/a/518394.png)](https://asciinema.org/a/518394?t=25&rows=18&speed=5&)
-
-Note: speed x5 on this video.
-
-## Setup
-
-### Nix
-
-Just run:
-```
-nix develop -c $SHELL
-```
-
-### Opam
-
-First, create a switch like so:
-
-```bash
-opam switch create . 5.0.0~alpha1+options --no-install
-```
-
-Then you can run:
+## Command line
 
 ```
-opam pin stdint https://github.com/andrenth/ocaml-stdint.git#322a8a4a8c69e4a0b75763460b915200356e3af3
-opam install ocamlformat
-opam install ocaml-lsp-server
-opam install . --deps-only --with-test
+tornado [options] SOURCE...
 ```
 
-## Build, tests and Downloading a file
+A source is a `.torrent` file, a magnet link, or an http, https or ftp address. To continue an
+interrupted download, run the same command again, or `tornado` alone for all of them.
+`tornado --help` lists the options.
 
-Build the codebase with:
-
-```
-dune build
-```
-
-Run test:
+## Building
 
 ```
-dune build @runtest --force --no-buffer
+dune build --release
+dune build --release @test/unit/runtest
 ```
 
-Execute it for download a torrent file:
+`curl-config` must be in the path. The application is built when camlkit is installed;
+`bundle/make-app.sh` puts it together:
 
 ```
-dune exec bin/cli.exe debian-11.4.0-arm64-netinst.iso.torrent
+bundle/make-app.sh DESTDIR VERSION _build/default/src/gui/main.exe _build/default/src/cli/main.exe
 ```
 
+`test/net` has scripts that test transfers against local servers and against peers that
+misbehave. They need Python 3 and aria2. How it works inside is in [doc/DESIGN.md](doc/DESIGN.md).
+
+## Not supported
+
+Encrypted peer connections, uTP, version 2 torrents, choosing single files of a torrent, and
+opening the port on the router (UPnP, NAT-PMP).
+
+Tornado was started by [fraidev](https://github.com/fraidev/tornado). The engine was written
+anew in December 2026.
