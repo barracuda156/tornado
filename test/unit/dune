@@ -1,4 +1,4 @@
 (test
- (name runner)
+ (name unit)
  (package tornado)
- (libraries alcotest tornado shared))
+ (libraries unix tornado_proto tornado_engine))

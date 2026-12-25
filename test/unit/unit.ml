@@ -1,0 +1,156 @@
+open Tornado_proto
+open Tornado_engine
+module B = Bencode
+module M = Metainfo
+
+let failed = ref 0
+
+let check name ok =
+  if not ok
+  then (
+    incr failed;
+    Printf.printf "FAIL %s\n%!" name)
+;;
+
+let raises f = match f () with _ -> false | exception (B.Error _ | M.Invalid _) -> true
+
+let bencode () =
+  let v = B.Dict [ "a", Int 5000000000L; "b", List [ Str "x"; Int (-3L) ]; "c", Str "" ] in
+  check "round trip" (B.decode (B.encode v) = v);
+  check "keys are sorted" (B.encode (Dict [ "b", Int 1L; "a", Int 2L ]) = "d1:ai2e1:bi1ee");
+  List.iter
+    (fun s -> check (Printf.sprintf "refuses %S" s) (raises (fun () -> B.decode s)))
+    [ ""; "i"; "ie"; "i5"; "5:abc"; "l"; "d1:a"; "di1ei2ee"; "99999999999999999999:"; "9999999999:a"; "x"
+    ; String.make 100000 'l' ]
+;;
+
+let info ?(pieces = 2) ?(name = "n") rest =
+  B.encode
+    (Dict ([ "name", B.Str name; "piece length", Int 16384L; "pieces", Str (String.make (20 * pieces) 'h') ] @ rest))
+;;
+
+let file ?(attr = []) len path =
+  B.Dict ([ "length", B.Int len; "path", List (List.map (fun s -> B.Str s) path) ] @ attr)
+;;
+
+let metainfo () =
+  let i = M.parse_info (info [ "length", Int 20000L ]) in
+  check "last piece" (M.piece_size i 1 = 20000 - 16384);
+  check "size and pieces must agree" (raises (fun () -> M.parse_info (info [ "length", Int 40000L ])));
+  let big = 6_000_000_000L in
+  let n = Int64.to_int (Int64.div (Int64.add big 16383L) 16384L) in
+  let i = M.parse_info (info ~pieces:n [ "length", Int big ]) in
+  check "beyond 4 GB" (i.total = big && i.npieces = n);
+  let i =
+    M.parse_info
+      (info ~name:"../evil"
+         [ ( "files"
+           , List
+               [ file 10L [ ".."; ".."; "etc"; "passwd" ]; file 0L [ "Read Me" ]; file 5L [ "read me" ]
+               ; file 20000L [ "a/b"; "c" ] ~attr:[ "attr", Str "p" ] ] ) ])
+  in
+  let paths = Array.to_list (Array.map (fun (f : M.file) -> f.path) i.files) in
+  check "no way out of the folder"
+    (List.for_all (fun p -> not (List.mem ".." (String.split_on_char '/' p))) paths
+     && not (String.contains i.name '/'));
+  check "names that differ in case" (List.nth paths 1 <> List.nth paths 2 && List.nth paths 2 = "read me (2)");
+  check "padding" i.files.(3).pad;
+  check "offsets" (i.files.(3).offset = 15L);
+  let t = B.encode (Dict [ "announce", Str "http://t/a"; "announce-list", List [ List [ Str "http://t/a"; Str "udp://u:1" ]; List [ Str "wss://no" ] ]; "info", B.decode (info [ "length", Int 20000L ]) ]) in
+  let m = M.of_torrent t in
+  check "tiers" (m.tiers = [ [ "http://t/a"; "udp://u:1" ] ]);
+  check "hash" (m.hash = Sys_.Sha1.string (info [ "length", Int 20000L ]));
+  check "not a torrent" (raises (fun () -> M.of_torrent "<html>"))
+;;
+
+let magnets () =
+  let hex = "0123456789abcdef0123456789abcdef01234567" in
+  let m = M.of_magnet ("magnet:?dn=A+b%20c%2Fd&xt=urn:btih:" ^ hex ^ "&tr=http%3A%2F%2Ft%2Fa%3Fx%3D1") in
+  check "hex hash" (Sys_.hex m.hash = hex);
+  check "name" (m.title = "A b c_d");
+  check "tracker" (m.tiers = [ [ "http://t/a?x=1" ] ]);
+  check "base32 hash"
+    (Sys_.hex (M.of_magnet "magnet:?xt=urn:btih:AERUKZ4JVPG66AJDIVTYTK6N54ASGRLH").hash = hex);
+  check "no hash" (raises (fun () -> M.of_magnet "magnet:?dn=x"));
+  check "percent" (M.percent_decode "a%41%zz%4" = "aA%zz%4" && M.percent_decode "%41" = "A")
+;;
+
+let sha () =
+  check "sha1" (Sys_.hex (Sys_.Sha1.string "abc") = "a9993e364706816aba3e25717850c26c9cd0d89d")
+;;
+
+let network () =
+  let ip s = Net.ip_string (Net.raw_ip (Unix.inet_addr_of_string s)) in
+  check "ipv4" (ip "10.1.2.3" = "10.1.2.3");
+  check "ipv6" (ip "2001:db8::1" = "2001:db8:0:0:0:0:0:1" && ip "::1" = "0:0:0:0:0:0:0:1");
+  check "mapped" (ip "::ffff:1.2.3.4" = "1.2.3.4");
+  check "url" (Net.split_url "udp://h.org:80/announce" = ("h.org", 80, "/announce"));
+  check "peers" (Net.peers 4 "\001\002\003\004\000\080\001\001\001\001\000\000" = [ "\001\002\003\004", 80 ])
+;;
+
+(* a torrent of several files written block by block and read back *)
+let storage () =
+  let dir = Filename.concat (Filename.get_temp_dir_name ()) (Printf.sprintf "tornado-unit-%d" (Unix.getpid ())) in
+  Unix.mkdir dir 0o700;
+  let i =
+    M.parse_info
+      (info ~pieces:4
+         [ ( "files"
+           , List
+               [ file 10L [ "a" ]; file 0L [ "e" ]; file 30000L [ "d"; "b" ]
+               ; file 6000L [ "p" ] ~attr:[ "attr", Str "p" ]; file 20000L [ "c" ] ] ) ])
+  in
+  let st = Storage.create i dir "t" in
+  let n = Int64.to_int i.total in
+  let data = Bytes.init n (fun k -> if k >= 30010 && k < 36010 then '\000' else Char.chr (k * 7 land 255)) in
+  let ok = ref true in
+  List.iter
+    (fun p ->
+      let len = min 16384 (n - (p * 16384)) in
+      if Storage.write st (Int64.of_int (p * 16384)) data (p * 16384) len <> 0 then ok := false)
+    [ 3; 1; 0; 2 ];
+  Storage.create_empty st;
+  let back = Bytes.create n in
+  check "write" !ok;
+  check "read" (Storage.read st 0L back 0 n = 0 && back = data);
+  let c = Sys_.Sha1.start () in
+  check "hash across files" (Storage.hash st c 5L (n - 5) = 0 && Sys_.Sha1.finish c = Sys_.Sha1.string (Bytes.sub_string data 5 (n - 5)));
+  check "no padding file" (not (Sys.file_exists (Storage.path st 3)));
+  check "empty file" (Sys.file_exists (Storage.path st 1));
+  check "missing data" (Storage.read (Storage.create i dir "other") 0L back 0 10 = 2);
+  Storage.delete st;
+  check "nothing left" (Sys.readdir dir = [||]);
+  Unix.rmdir dir
+;;
+
+let names () =
+  let d = Web.disposition_name in
+  check "quoted" (d "attachment; filename=\"a b.zip\"" = Some "a b.zip");
+  check "encoded" (d "attachment; filename=x; filename*=UTF-8''%C3%A9.zip" = Some "\xc3\xa9.zip");
+  check "no path" (d "attachment; filename=\"../../x\"" = Some "x");
+  check "from the address" (Web.url_name "http://h/a/b%20c.iso?x=/y" = "b c.iso");
+  check "no name" (Web.url_name "http://h/" = "download");
+  check "long name" (String.length (M.clean_name (String.make 400 'a' ^ ".iso")) <= 240)
+;;
+
+let messages () =
+  let v =
+    { Ipc.id = "i"; name = "n"; web = true; state = Retrying; total = 9_000_000_000L; have = 5L; down = 1; up = 2
+    ; uploaded = 3L; peers = 4; senders = 5; receivers = 6; note = "x"; path = "/p" }
+  in
+  check "view" (Ipc.view_of_b (Ipc.view_to_b v) = v);
+  let r, w = Unix.pipe () in
+  let s = Ipc.frame (Str "one") ^ Ipc.frame (Int 2L) in
+  let got = ref [] and rd = Ipc.Reader.create () in
+  String.iter
+    (fun c ->
+      ignore (Unix.write_substring w (String.make 1 c) 0 1);
+      ignore (Ipc.Reader.read rd r (fun v -> got := v :: !got)))
+    s;
+  check "frames in pieces" (!got = [ B.Int 2L; Str "one" ])
+;;
+
+let () =
+  List.iter (fun f -> f ()) [ bencode; metainfo; magnets; sha; network; storage; names; messages ];
+  if !failed > 0 then exit 1 else print_endline "all passed"
+;;

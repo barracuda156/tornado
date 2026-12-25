@@ -1,0 +1,4 @@
+(executable
+ (name main)
+ (public_name tornado)
+ (libraries unix tornado_proto tornado_engine))

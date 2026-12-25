@@ -1,5 +1,0 @@
-(executable
- (name cli)
- (package tornado)
- (public_name tornado_cli.exe)
- (libraries tornado))

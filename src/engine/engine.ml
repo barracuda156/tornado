@@ -1,0 +1,439 @@
+open Tornado_proto
+open Sys_
+module B = Bencode
+module T = Torrent
+
+type item = T of T.t | W of Web.t
+
+type entry =
+  { item : item
+  ; seq : int
+  ; mutable info_saved : bool
+  }
+
+type event =
+  | Finished of Ipc.view
+  | Problem of string
+
+let entries : entry list ref = ref []
+let seq = ref 0
+let emit : (event -> unit) ref = ref ignore
+let id e = match e.item with T t -> hex t.hash | W w -> w.id
+let view e = match e.item with T t -> T.view t | W w -> Web.view w
+let find i = List.find_opt (fun e -> id e = i) !entries
+let file e ext = Filename.concat !Ctx.save_dir (id e ^ ext)
+
+(* ---- saving ---- *)
+
+let save e =
+  let v = match e.item with T t -> T.to_b t | W w -> Web.to_b w in
+  let v = match v with B.Dict d -> B.Dict (("seq", B.of_int e.seq) :: d) | v -> v in
+  try
+    (match e.item with
+     | T ({ info = Some i; _ }) when not e.info_saved ->
+       write_atomic (file e ".info") i.raw;
+       e.info_saved <- true
+     | _ -> ());
+    write_atomic (file e ".item") (B.encode v);
+    match e.item with T t -> t.dirty <- false | W w -> w.dirty <- false
+  with Unix.Unix_error (err, _, _) -> log "cannot save: %s" (Unix.error_message err)
+;;
+
+let dirty e = match e.item with T t -> t.dirty | W w -> w.dirty
+let settings_file () = Filename.concat !Ctx.save_dir "settings"
+
+let save_settings () =
+  try write_atomic (settings_file ()) (B.encode (Ipc.settings_to_b !Ctx.settings))
+  with Unix.Unix_error _ -> ()
+;;
+
+let save_dht () =
+  try write_atomic (Filename.concat !Ctx.save_dir "dht") (B.encode (Dht.to_b ()))
+  with Unix.Unix_error _ -> ()
+;;
+
+let forget e =
+  entries := List.filter (fun x -> x != e) !entries;
+  List.iter (fun x -> try Unix.unlink (file e x) with Unix.Unix_error _ -> ()) [ ".item"; ".info" ]
+;;
+
+let load_item name =
+  let path = Filename.concat !Ctx.save_dir name in
+  match B.decode (read_file path) with
+  | exception (B.Error _ | Sys_error _ | End_of_file) -> log "cannot read %s" path; None
+  | v ->
+    let item =
+      if B.str "kind" v = Some "web" then W (Web.of_b v)
+      else (
+        let info =
+          match read_file (Filename.chop_suffix path ".item" ^ ".info") with
+          | raw when Sha1.string raw = B.str_or "" "hash" v ->
+            (try Some (Metainfo.parse_info raw) with Metainfo.Invalid _ -> None)
+          | _ -> None
+          | exception (Sys_error _ | End_of_file) -> None
+        in
+        T (T.of_b v info))
+    in
+    let e = { item; seq = B.int_or 0 "seq" v; info_saved = (match item with T { info = None; _ } -> false | _ -> true) } in
+    seq := max !seq e.seq;
+    Some e
+;;
+
+let begin_item e =
+  match e.item with
+  | T t -> if t.paused then t.phase <- Stopped else T.start t
+  | W w -> if not w.paused then Web.start w
+;;
+
+let load_all () =
+  entries
+  := Sys.readdir !Ctx.save_dir |> Array.to_list
+     |> List.filter (fun n -> Filename.check_suffix n ".item")
+     |> List.filter_map load_item
+     |> List.sort (fun a b -> compare a.seq b.seq);
+  List.iter begin_item !entries
+;;
+
+(* ---- commands ---- *)
+
+let insert item =
+  incr seq;
+  let e = { item; seq = !seq; info_saved = false } in
+  entries := !entries @ [ e ];
+  begin_item e;
+  save e;
+  e
+;;
+
+let resume e =
+  match e.item with
+  | T t ->
+    (match t.phase with
+     | Stopped | Failed _ -> T.start t
+     | _ -> ())
+  | W w -> Web.start w
+;;
+
+let pause e =
+  (match e.item with T t -> T.pause t | W w -> Web.pause w);
+  save e
+;;
+
+let remove e ~files =
+  (match e.item with
+   | T t ->
+     T.pause t;
+     if files then Option.iter Storage.delete t.st
+   | W w -> if files || w.phase <> Web.Done then Web.delete w else Web.pause w);
+  forget e
+;;
+
+let ensure_dir dir =
+  (* never recreate the mount point of a volume that is away *)
+  if Sys.file_exists dir then Ok ()
+  else if Sys.file_exists (Filename.dirname dir)
+  then (try mkdir_p dir; Ok () with Unix.Unix_error (e, _, _) -> Error (Unix.error_message e))
+  else Error (Printf.sprintf "The folder %s is not available" dir)
+;;
+
+let add_meta (m : Metainfo.t) dir =
+  match find (hex m.hash) with
+  | Some ({ item = T t; _ } as e) ->
+    let known = List.concat_map (fun (x : Tracker.tier) -> x.urls) t.tiers in
+    let fresh = List.filter_map (fun l -> match List.filter (fun u -> not (List.mem u known)) l with [] -> None | l -> Some l) m.tiers in
+    t.tiers <- t.tiers @ List.map Tracker.tier fresh;
+    if t.info = None && m.info <> None
+    then (
+      T.halt t;
+      t.info <- m.info;
+      t.title <- m.title;
+      if not t.paused then T.start t);
+    t.dirty <- true;
+    Ok e
+  | Some e -> Ok e
+  | None ->
+    (match ensure_dir dir with
+     | Error e -> Error e
+     | Ok () ->
+       Ok (insert (T (T.create ~hash:m.hash ~dir ~title:m.title ~info:m.info ~tiers:m.tiers))))
+;;
+
+let is_url s =
+  let low = String.lowercase_ascii s in
+  List.exists
+    (fun p -> String.length s > String.length p && String.sub low 0 (String.length p) = p)
+    [ "http://"; "https://"; "ftp://"; "ftps://" ]
+;;
+
+let web_id url dir = "w" ^ String.sub (hex (Sha1.string (url ^ "\n" ^ dir))) 0 24
+
+let add_web url dir =
+  let i = web_id url dir in
+  match find i with
+  | Some e -> resume e; Ok e
+  | None -> (match ensure_dir dir with Error e -> Error e | Ok () -> Ok (insert (W (Web.create ~id:i ~url ~dir))))
+;;
+
+let add_torrent_data s dir =
+  match Metainfo.of_torrent s with
+  | m -> add_meta m dir
+  | exception Metainfo.Invalid e -> Error e
+;;
+
+(* a torrent file, a magnet link or an address *)
+let add src dir =
+  let src = String.trim src in
+  if Metainfo.is_magnet src
+  then (match Metainfo.of_magnet src with m -> add_meta m dir | exception Metainfo.Invalid e -> Error e)
+  else if is_url src then add_web src dir
+  else (
+    match read_file src with
+    | s -> Result.map_error (fun e -> Filename.basename src ^ ": " ^ e) (add_torrent_data s dir)
+    | exception (Sys_error _ | End_of_file) -> Error (Printf.sprintf "%s cannot be read" src))
+;;
+
+let is_torrent (w : Web.t) =
+  w.ctype = "application/x-bittorrent" || Filename.check_suffix (String.lowercase_ascii w.name) ".torrent"
+;;
+
+let on_web_done (w : Web.t) =
+  match find w.id with
+  | None -> ()
+  | Some e ->
+    save e;
+    let path = Filename.concat w.dir w.name in
+    let small = match Unix.stat path with s -> s.st_size < 10_000_000 | exception _ -> false in
+    (match if is_torrent w && small then Some (Metainfo.of_torrent (read_file path)) else None with
+     | Some m ->
+       (match add_meta m w.dir with
+        | Ok _ -> remove e ~files:true
+        | Error err -> !emit (Problem err))
+     | None | (exception (Metainfo.Invalid _ | Sys_error _ | End_of_file)) -> !emit (Finished (view e)))
+;;
+
+(* mark a stopped or complete torrent as safely on the disk *)
+let settle e (t : T.t) k =
+  match t.st with
+  | Some st when t.saved <> None || T.complete t ->
+    t.syncing <- true;
+    Storage.sync st (fun () ->
+      t.syncing <- false;
+      (match t.saved with
+       | Some s when t.phase <> Running -> t.saved <- Some { s with s_clean = true; s_files = Storage.stats st }
+       | _ -> t.clean <- true);
+      if List.memq e !entries then save e;
+      k ())
+  | _ -> k ()
+;;
+
+let on_torrent_done t =
+  match List.find_opt (fun e -> match e.item with T x -> x == t | W _ -> false) !entries with
+  | None -> ()
+  | Some e -> save e; settle e t ignore; !emit (Finished (view e))
+;;
+
+(* ---- the network ---- *)
+
+let listeners = ref 0
+
+let accept fd _ =
+  let rec go n =
+    if n > 0
+    then (
+      match Unix.accept ~cloexec:true fd with
+      | s, ADDR_INET (a, port) ->
+        if !Ctx.conns >= Ctx.max_conns + 20 then Unix.close s
+        else (
+          Unix.set_nonblock s;
+          ignore (T.make_peer s (Net.raw_ip a) port ~incoming:true None None));
+        go (n - 1)
+      | s, _ -> Unix.close s
+      | exception Unix.Unix_error _ -> ())
+  in
+  go 20
+;;
+
+let listen port =
+  let one dom any port =
+    let fd = Unix.socket ~cloexec:true dom SOCK_STREAM 0 in
+    try
+      Unix.setsockopt fd SO_REUSEADDR true;
+      if dom = Unix.PF_INET6 then Unix.setsockopt fd IPV6_ONLY true;
+      Unix.bind fd (ADDR_INET (any, port));
+      Unix.listen fd 50;
+      Unix.set_nonblock fd;
+      ignore (Loop.add fd (fun () -> 1) (accept fd));
+      incr listeners;
+      (match Unix.getsockname fd with ADDR_INET (_, p) -> p | _ -> 0)
+    with Unix.Unix_error _ -> Unix.close fd; 0
+  in
+  let v4 = if !Ctx.listen_on = "" then Unix.inet_addr_any else Unix.inet_addr_of_string !Ctx.listen_on in
+  let rec go n =
+    if n = 10 then one PF_INET v4 0
+    else (match one PF_INET v4 (port + n) with 0 -> go (n + 1) | p -> p)
+  in
+  let p = go 0 in
+  Ctx.port := p;
+  if p > 0 && !Ctx.listen_on = ""
+  then (try ignore (one PF_INET6 Unix.inet6_addr_any p) with Unix.Unix_error _ -> ());
+  let everywhere = !Ctx.listen_on = "" || !Ctx.dht in
+  Net.Udp.init (if everywhere then Unix.inet_addr_any else v4) ~v6:everywhere p
+;;
+
+let init ~save_dir ~settings =
+  Random.self_init ();
+  Sys.set_signal Sys.sigpipe Signal_ignore;
+  Ctx.save_dir := save_dir;
+  Ctx.settings := settings;
+  Ctx.apply ();
+  Ctx.boot := boot_time ();
+  Ctx.key := Random.bits ();
+  Ctx.peer_id
+  := "-TO1000-"
+     ^ String.init 12 (fun _ -> "0123456789abcdefghijklmnopqrstuvwxyz".[Random.int 36]);
+  raise_fd_limit 2048;
+  Curl.init ();
+  Net.Jobs.init ();
+  Dht.id := String.init 20 (fun _ -> Char.chr (Random.int 256));
+  (match B.decode (read_file (Filename.concat save_dir "dht")) with
+   | v -> Dht.load v
+   | exception _ -> ());
+  Net.Udp.on_packet
+  := (fun ip port b n ->
+       if n > 0 && Bytes.get b 0 = 'd' then Dht.packet ip port b n else Tracker.udp_packet ip b n);
+  T.find
+  := (fun hash ->
+       List.find_map (fun e -> match e.item with T t when t.hash = hash -> Some t | _ -> None) !entries);
+  T.taken
+  := (fun dir name ->
+       let low = String.lowercase_ascii in
+       List.exists
+         (fun e ->
+           match e.item with
+           | T t -> t.dir = dir && t.root <> "" && low t.root = low name
+           | W w -> w.dir = dir && w.phase <> Web.Done && low w.name = low name)
+         !entries);
+  T.done_cb := on_torrent_done;
+  Web.done_cb := on_web_done;
+  listen settings.port
+;;
+
+(* ---- the loop ---- *)
+
+let last_tick = ref 0.
+let next_save = ref 0.
+let on_tick : (unit -> unit) ref = ref ignore
+
+let checking () =
+  List.find_map
+    (fun e -> match e.item with T ({ phase = Checking c; _ } as t) -> Some (t, c) | _ -> None)
+    !entries
+;;
+
+(* one speed limit for everything: equal parts for each web connection and all torrents *)
+let share_limit () =
+  let limit = Ctx.down_limit () in
+  if limit > 0 || !Web.share > 0
+  then (
+    let conns, speed, torrents =
+      List.fold_left
+        (fun (c, s, t) e ->
+          match e.item with
+          | W w when w.phase = Web.Active -> c + max 1 (Web.live w), s + Rate.get w.rate, t
+          | T x when x.phase = T.Running && not (T.complete x) -> c, s, 1
+          | _ -> c, s, t)
+        (0, 0, 0) !entries
+    in
+    let share = if limit = 0 then 0 else max 1024 (limit / max 1 (conns + torrents)) in
+    Ctx.down.per_s <- (if limit = 0 then 0 else max 1024 (limit - min speed (conns * share)));
+    if share <> !Web.share
+    then (
+      Web.share := share;
+      List.iter
+        (fun e ->
+          match e.item with
+          | W w -> List.iter (fun (p : Web.part) -> if p.slot >= 0 then Curl.set_limit p.slot share) w.parts
+          | T _ -> ())
+        !entries))
+;;
+
+let tick dt =
+  share_limit ();
+  T.tick_strays ();
+  List.iter (fun e -> match e.item with T t -> T.tick t dt | W w -> Web.tick w dt) !entries;
+  Tracker.udp_tick ();
+  Dht.tick ();
+  keep_awake
+    (List.exists
+       (fun e ->
+         match (view e).state with
+         | Checking | Metadata | Connecting | Downloading | Retrying -> true
+         | _ -> false)
+       !entries);
+  if now () > !next_save
+  then (
+    next_save := now () +. 5.;
+    List.iter (fun e -> if dirty e then save e) !entries);
+  !on_tick ()
+;;
+
+let step () =
+  let check = checking () in
+  if Ctx.down.per_s > 0 then Limit.refill Ctx.down;
+  if Ctx.up.per_s > 0 then Limit.refill Ctx.up;
+  let ms =
+    if check <> None then 0
+    else if not (Limit.ok Ctx.down && Limit.ok Ctx.up) then 30
+    else 250
+  in
+  Loop.once ms;
+  Curl.pump ();
+  (match check with
+   | Some (t, c) -> (match t.phase with Checking c' when c' == c -> T.check_step t c (now () +. 0.03) | _ -> ())
+   | None -> ());
+  List.iter (fun e -> match e.item with W w -> Web.watch w | T _ -> ()) !entries;
+  let n = now () in
+  if n -. !last_tick >= 1.
+  then (
+    let dt = if !last_tick = 0. then 1. else n -. !last_tick in
+    last_tick := n;
+    tick dt)
+;;
+
+(* tell the trackers, write everything out, and return when it is on the disk *)
+let shutdown () =
+  let trackers = ref 0 and syncs = ref 0 in
+  List.iter
+    (fun e ->
+      match e.item with
+      | T t ->
+        trackers := !trackers + T.stop_trackers t (fun () -> decr trackers);
+        let was = t.phase in
+        (match t.phase with
+         | Running | Meta -> T.halt t; t.phase <- Stopped
+         | _ -> ());
+        save e;
+        if was = Running && not t.clean then (incr syncs; settle e t (fun () -> decr syncs))
+      | W w ->
+        if w.phase = Web.Active
+        then (
+          Web.release w;
+          w.phase <- Web.Stopped;
+          incr syncs;
+          save e;
+          Net.Jobs.sync [| Filename.concat w.dir w.tmp |] (fun () ->
+            decr syncs;
+            w.clean <- true;
+            w.safe <- List.map (fun (p : Web.part) -> p.from, p.stop) w.parts, w.next;
+            save e))
+        else save e)
+    !entries;
+  save_dht ();
+  keep_awake false;
+  let limit = now () +. 3. in
+  while !syncs > 0 || (!trackers > 0 && now () < limit) do
+    Loop.once 100;
+    Curl.pump ();
+    Tracker.udp_tick ()
+  done
+;;

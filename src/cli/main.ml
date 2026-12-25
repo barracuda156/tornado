@@ -1,0 +1,295 @@
+open Tornado_proto
+open Tornado_engine
+module B = Bencode
+
+let usage =
+  "tornado: a BitTorrent client and download manager\n\n\
+   tornado [options] SOURCE...   SOURCE: a .torrent file, a magnet link, or an http, https or ftp address\n\
+   tornado                       continue interrupted downloads\n\n\
+   A download that was interrupted continues when the same command is run again.\n\n\
+   options:\n"
+;;
+
+let home = try Sys.getenv "HOME" with Not_found -> "."
+let support = Filename.concat home "Library/Application Support/Tornado"
+
+let lock path =
+  let fd = Unix.openfile path [ O_RDWR; O_CREAT; O_CLOEXEC ] 0o600 in
+  match Unix.lockf fd F_TLOCK 0 with
+  | () -> Some fd
+  | exception Unix.Unix_error _ -> Unix.close fd; None
+;;
+
+let stop = ref false
+
+let on_signals () =
+  let h = Sys.Signal_handle (fun _ -> if !stop then exit 130; stop := true) in
+  List.iter (fun s -> Sys.set_signal s h) [ Sys.sigint; Sys.sigterm; Sys.sighup ]
+;;
+
+(* ---- behind the app: commands on stdin, events on stdout ---- *)
+
+let service dir =
+  Sys_.mkdir_p dir;
+  let rec wait n =
+    match lock (Filename.concat dir "lock") with
+    | Some _ -> ()
+    | None ->
+      if n = 0 then (prerr_endline "tornado: already running"; exit 1);
+      Unix.sleepf 0.25;
+      wait (n - 1)
+  in
+  wait 1200;
+  let default =
+    { Ipc.dir = Filename.concat home "Downloads"; down_limit = 0; up_limit = 0; port = 51413; ratio = 200 }
+  in
+  let settings =
+    match B.decode (Sys_.read_file (Filename.concat dir "settings")) with
+    | v -> Ipc.settings_of_b default v
+    | exception _ -> default
+  in
+  Engine.init ~save_dir:dir ~settings;
+  let out = Buf.create 65536 in
+  Unix.set_nonblock Unix.stdin;
+  Unix.set_nonblock Unix.stdout;
+  let send v = Buf.str out (Ipc.frame v) in
+  let list () =
+    if out.len = 0
+    then
+      send
+        (Dict
+           [ "ev", Str "list"
+           ; "items", List (List.map (fun e -> Ipc.view_to_b (Engine.view e)) !Engine.entries)
+           ; "free", Int (Sys_.free_space !Ctx.settings.dir) ])
+  in
+  let tell_settings () = send (Dict [ "ev", Str "settings"; "s", Ipc.settings_to_b !Ctx.settings ]) in
+  let problem s = send (Dict [ "ev", Str "error"; "msg", Str s ]) in
+  let command v =
+    let entry f = Option.iter f (Option.bind (B.str "id" v) Engine.find) in
+    (match B.str_or "" "cmd" v with
+     | "add" ->
+       (match Engine.add (B.str_or "" "src" v) (B.str_or !Ctx.settings.dir "dir" v) with
+        | Ok _ -> ()
+        | Error e -> problem e)
+     | "pause" -> entry Engine.pause
+     | "resume" -> entry Engine.resume
+     | "check" -> entry (fun e -> match e.item with Engine.T t -> Torrent.recheck t | W _ -> ())
+     | "remove" -> entry (Engine.remove ~files:(B.bool "files" v))
+     | "set" ->
+       Ctx.settings := Ipc.settings_of_b !Ctx.settings (Option.value (B.get "s" v) ~default:(B.Dict []));
+       Ctx.apply ();
+       Engine.save_settings ();
+       tell_settings ()
+     | "quit" -> stop := true
+     | _ -> ());
+    list ()
+  in
+  let reader = Ipc.Reader.create () in
+  let src = ref None in
+  src
+  := Some
+       (Loop.add Unix.stdin (fun () -> 1) (fun _ ->
+          if not (Ipc.Reader.read reader Unix.stdin command)
+          then (
+            stop := true;
+            Option.iter Loop.remove !src)));
+  ignore
+    (Loop.add Unix.stdout
+       (fun () -> if out.len > 0 then 2 else 0)
+       (fun _ ->
+         match Unix.write Unix.stdout out.b out.pos out.len with
+         | n -> Buf.drop out n
+         | exception Unix.Unix_error ((EAGAIN | EINTR), _, _) -> ()
+         | exception Unix.Unix_error _ -> Buf.drop out out.len));
+  (Engine.emit
+   := function
+      | Finished v -> send (Dict [ "ev", Str "done"; "item", Ipc.view_to_b v ])
+      | Problem s -> problem s);
+  Engine.on_tick := list;
+  tell_settings ();
+  Engine.load_all ();
+  list ();
+  while not !stop do
+    Engine.step ()
+  done;
+  Engine.shutdown ()
+;;
+
+(* ---- on a terminal ---- *)
+
+let short s n =
+  if String.length s <= n then s
+  else (
+    let rec cut k = if k > 0 && Char.code s.[k] land 0xc0 = 0x80 then cut (k - 1) else k in
+    String.sub s 0 (cut (n - 3)) ^ "...")
+;;
+
+let seeding = ref false
+
+let line (v : Ipc.view) =
+  let sz = Torrent.size_text in
+  let pct =
+    if Int64.compare v.total 0L > 0 then Printf.sprintf "%5.1f%%" (Int64.to_float v.have *. 100. /. Int64.to_float v.total)
+    else "      "
+  in
+  let detail =
+    match v.state with
+    | Checking -> "checking"
+    | Metadata -> Printf.sprintf "getting the file list, %d peers" v.peers
+    | Connecting -> "connecting"
+    | Downloading ->
+      let left = Int64.to_float (Int64.sub v.total v.have) in
+      let eta =
+        if v.down <= 0 || v.total < 0L then ""
+        else (
+          let s = left /. float_of_int v.down in
+          if s > 360000. then ""
+          else (
+            let s = int_of_float s in
+            Printf.sprintf ", %d:%02d:%02d left" (s / 3600) (s / 60 mod 60) (s mod 60)))
+      in
+      Printf.sprintf "%s of %s, %s/s, %d %s%s" (sz v.have)
+        (if v.total < 0L then "?" else sz v.total)
+        (sz (Int64.of_int v.down)) v.peers (if v.web then "connections" else "peers") eta
+    | Seeding when not !seeding -> "done, " ^ sz v.total
+    | Seeding -> Printf.sprintf "seeding, %s/s, %d peers, %s sent" (sz (Int64.of_int v.up)) v.receivers (sz v.uploaded)
+    | Finished -> "done, " ^ sz v.total
+    | Paused -> "stopped"
+    | Retrying -> "waiting: " ^ v.note
+    | Failed -> v.note
+  in
+  let note = if v.state = Downloading && v.peers = 0 && v.note <> "" then " (" ^ v.note ^ ")" else "" in
+  pct, detail ^ note
+;;
+
+let run dir seed check sources =
+  let save = Filename.concat support "cli" in
+  Sys_.mkdir_p save;
+  let settings = { !Ctx.settings with dir } in
+  Engine.init ~save_dir:save ~settings;
+  let failed = ref false in
+  seeding := seed;
+  (Engine.emit := function Problem s -> prerr_endline ("tornado: " ^ s); failed := true | Finished _ -> ());
+  let locks = Hashtbl.create 4 in
+  let claim id =
+    match lock (Filename.concat save (id ^ ".lock")) with
+    | Some fd -> Hashtbl.replace locks id fd; true
+    | None -> Printf.eprintf "tornado: another tornado is downloading %s\n%!" id; failed := true; false
+  in
+  let unlock id = try Unix.unlink (Filename.concat save (id ^ ".lock")) with Unix.Unix_error _ -> () in
+  let restore id =
+    if Sys.file_exists (Filename.concat save (id ^ ".item"))
+    then
+      Option.iter
+        (fun (e : Engine.entry) ->
+          (match e.item with T t -> t.paused <- false | W w -> w.paused <- false);
+          Engine.entries := !Engine.entries @ [ e ];
+          Engine.begin_item e;
+          match e.item with T t when check -> Torrent.recheck t | _ -> ())
+        (Engine.load_item (id ^ ".item"))
+  in
+  (if sources = []
+   then
+     Array.iter
+       (fun n -> if Filename.check_suffix n ".item" then (let id = Filename.chop_suffix n ".item" in if claim id then restore id))
+       (Sys.readdir save)
+   else
+     List.iter
+       (fun s ->
+         let id =
+           try
+             if Metainfo.is_magnet s then Some (Sys_.hex (Metainfo.of_magnet s).hash)
+             else if Engine.is_url s then Some (Engine.web_id s dir)
+             else Some (Sys_.hex (Metainfo.of_torrent (Sys_.read_file s)).hash)
+           with Metainfo.Invalid _ | Sys_error _ -> None
+         in
+         match id with
+         | Some id when not (claim id) -> ()
+         | _ ->
+           Option.iter restore id;
+           (match Engine.add s dir with
+            | Ok _ -> ()
+            | Error e -> prerr_endline ("tornado: " ^ e); failed := true))
+       sources);
+  if !Engine.entries = [] then (if sources = [] then print_endline "Nothing to continue."; exit (if !failed then 1 else 0));
+  let tty = Unix.isatty Unix.stdout in
+  let drawn = ref 0 in
+  let last = Hashtbl.create 4 in
+  let show () =
+    let views = List.map Engine.view !Engine.entries in
+    if tty
+    then (
+      if !drawn > 0 then Printf.printf "\027[%dA" !drawn;
+      List.iter
+        (fun (v : Ipc.view) ->
+          let pct, d = line v in
+          Printf.printf "\r\027[K%s\n\r\027[K%s %s\n" (short v.name 78) pct (short d 71))
+        views;
+      drawn := 2 * List.length views)
+    else
+      List.iter
+        (fun (v : Ipc.view) ->
+          let pct, d = line v in
+          let key = v.state, (if v.total > 0L then Int64.to_int (Int64.div (Int64.mul v.have 10L) v.total) else 0) in
+          if Hashtbl.find_opt last v.id <> Some key
+          then (
+            Hashtbl.replace last v.id key;
+            Printf.printf "%s: %s %s\n" v.name (String.trim pct) d))
+        views;
+    flush stdout
+  in
+  let show () = try show () with Sys_error _ -> stop := true in
+  Engine.on_tick := show;
+  let is_done (v : Ipc.view) =
+    match v.state with
+    | Finished -> true
+    | Seeding -> not seed
+    | Failed -> failed := true; true
+    | _ -> false
+  in
+  while (not !stop) && not (List.for_all (fun e -> is_done (Engine.view e)) !Engine.entries) do
+    Engine.step ()
+  done;
+  show ();
+  Engine.shutdown ();
+  let finished = List.filter (fun (e : Engine.entry) ->
+    match e.item with T t -> Torrent.complete t | W w -> w.phase = Web.Done) !Engine.entries in
+  List.iter Engine.forget finished;
+  Hashtbl.iter (fun id _ -> unlock id) locks;
+  if !stop && List.length finished < List.length !Engine.entries + List.length finished then exit 130;
+  if !failed then exit 1
+;;
+
+let () =
+  let dir = ref "." and seed = ref false and check = ref false and engine = ref false in
+  let state = ref support and sources = ref [] in
+  let s = ref { Ipc.dir = "."; down_limit = 0; up_limit = 0; port = 51413; ratio = 0 } in
+  let spec =
+    Arg.align
+      [ "-d", Arg.Set_string dir, "DIR  download into DIR (default: the current folder)"
+      ; "-s", Arg.Set seed, "  keep seeding when complete, until interrupted"
+      ; "-c", Arg.Set check, "  check the files on the disk again first"
+      ; "--down", Arg.Int (fun n -> s := { !s with down_limit = max 0 n }), "N  limit the download speed to N KB/s"
+      ; "--up", Arg.Int (fun n -> s := { !s with up_limit = max 0 n }), "N  limit the upload speed to N KB/s"
+      ; "-p", Arg.Int (fun n -> s := { !s with port = n }), "PORT  listen on PORT (default: 51413)"
+      ; "--listen", Arg.Set_string Ctx.listen_on, "ADDR  accept connections on this IPv4 address only"
+      ; "--no-dht", Arg.Clear Ctx.dht, "  ask only the trackers for peers"
+      ; "-v", Arg.Set Sys_.verbose, "  write a log to stderr"
+      ; "--engine", Arg.Set engine, "  serve the Tornado app on stdin and stdout"
+      ; "--state", Arg.Set_string state, "DIR  where --engine keeps its state" ]
+  in
+  Arg.parse spec (fun x -> sources := x :: !sources) usage;
+  if !Ctx.listen_on <> ""
+  then (
+    match Unix.inet_addr_of_string !Ctx.listen_on with
+    | _ -> ()
+    | exception Failure _ -> prerr_endline "tornado: --listen needs an IPv4 address"; exit 2);
+  on_signals ();
+  if !engine then service !state
+  else (
+    let dir = if Filename.is_relative !dir then Filename.concat (Sys.getcwd ()) !dir else !dir in
+    let dir = if Filename.basename dir = "." then Filename.dirname dir else dir in
+    if not (Sys.file_exists dir && Sys.is_directory dir) then (Printf.eprintf "tornado: no folder %s\n" dir; exit 1);
+    Ctx.settings := { !s with ratio = (if !seed then -1 else 0) };
+    run dir !seed !check (List.rev !sources))
+;;

@@ -1,0 +1,3 @@
+(library
+ (name tornado_proto)
+ (libraries unix))

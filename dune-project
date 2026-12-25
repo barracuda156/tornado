@@ -2,27 +2,17 @@
 
 (name tornado)
 
-(version 0.1)
-
-(maintainers "fraifelipe@gmail.com")
+(version 2026.12.25)
 
 (generate_opam_files true)
 
 (package
  (name tornado)
- (synopsis "tornado")
- (description "Tornado")
+ (synopsis "BitTorrent client and download manager for Mac OS X")
+ (description
+  "A BitTorrent client and download manager with a native Cocoa application and a command line.")
  (depends
-  (alcotest :with-test)
-  (dune
-   (and
-    :build
-    (>= 3.1.1)))
-  piaf
-  progress
-  eio
-  eio_main
-  bencode
-  stdint
-  uri
-  ppx_deriving))
+  (ocaml
+   (>= 4.14))
+  conf-libcurl)
+ (depopts camlkit-gui))

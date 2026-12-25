@@ -1,0 +1,18 @@
+(library
+ (name tornado_engine)
+ (libraries unix tornado_proto)
+ (foreign_stubs
+  (language c)
+  (names stubs)
+  (flags :standard (:include curl-cflags.sexp)))
+ (c_library_flags
+  (:include curl-libs.sexp)))
+
+(rule
+ (targets curl-cflags.sexp curl-libs.sexp)
+ (action
+  (progn
+   (with-stdout-to curl-cflags.sexp (system "echo \"($(curl-config --cflags))\""))
+   (with-stdout-to curl-libs.sexp
+    (system
+     "echo \"($(curl-config --libs) -framework CoreFoundation -framework IOKit)\"")))))
