@@ -1,0 +1,14 @@
+(library
+ (name tornado_gui)
+ (modules cocoa link row app)
+ (optional)
+ (libraries unix tornado_proto camlkit-gui.AppKit))
+
+(executable
+ (name main)
+ (modules main)
+ (public_name tornado_gui)
+ (optional)
+ (link_flags
+  (-cclib "-framework AppKit"))
+ (libraries tornado_gui))

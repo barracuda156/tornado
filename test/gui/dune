@@ -1,0 +1,6 @@
+(executable
+ (name drive)
+ (optional)
+ (link_flags
+  (-cclib "-framework AppKit"))
+ (libraries tornado_gui))
