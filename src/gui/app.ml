@@ -217,7 +217,8 @@ let clicked () =
 
 let on_event v =
   match B.str_or "" "ev" v with
-  | "list" -> restarts := 0; on_list v
+  | "list" -> restarts := 0; on_list v; Inspector.follow (selection ())
+  | "detail" -> Inspector.answer v
   | "settings" ->
     settings := Option.map (Ipc.settings_of_b Ipc.defaults) (B.get "s" v)
   | "error" -> ignore (alert "The transfer could not be added" (B.str_or "" "msg" v) [ "OK" ])
@@ -416,11 +417,12 @@ let tool_items =
           box dark 13. 25. 6. 2.)))
   ; "pause", ("Pause", "Pause the selected transfers", "pauseSelected:", icon (fun () -> box dark 9. 7. 5. 18.; box dark 18. 7. 5. 18.))
   ; "resume", ("Resume", "Resume the selected transfers", "resumeSelected:", icon (fun () -> polygon (Lazy.force good) [ 10., 6.; 25., 16.; 10., 26. ]))
+  ; "info", ("Info", "Show or hide the Info window", "toggleInfo:", lazy (named_image "NSInfo"))
   ]
 ;;
 
 let tool_order =
-  [ "open"; "address"; "remove"; "trash"; "NSToolbarSeparatorItem"; "pause"; "resume"; "NSToolbarFlexibleSpaceItem" ]
+  [ "open"; "address"; "remove"; "trash"; "NSToolbarSeparatorItem"; "pause"; "resume"; "NSToolbarFlexibleSpaceItem"; "info" ]
 ;;
 
 let tool_item name =
@@ -491,7 +493,10 @@ let controller_class =
          ; action "showWindow:" (fun _ _ -> call1 !window "makeKeyAndOrderFront:" nil)
          ; question "validateMenuItem:" enabled
          ; question "validateToolbarItem:" enabled
-         ; action "tableViewSelectionDidChange:" (fun _ _ -> validate_toolbar ())
+         ; action "tableViewSelectionDidChange:" (fun _ _ ->
+             validate_toolbar ();
+             Inspector.follow (selection ()))
+         ; action "toggleInfo:" (fun _ _ -> Inspector.toggle (selection ()))
          ; NSTableViewDataSource.numberOfRowsInTableView' (fun _ _ _ ->
              Signed.LLong.of_int (Array.length !views))
          ; NSTableViewDataSource.tableView'objectValueForTableColumn'row' (fun _ _ _ _ row ->
@@ -583,7 +588,7 @@ let build_menu target =
       ; holder "Transfers"
           [ t "Pause" "pauseSelected:" "."; t "Resume" "resumeSelected:" "/"; pause_all; resume_all
           ; separator (); with_option "Move Up" "moveUp:" "\xef\x9c\x80"; with_option "Move Down" "moveDown:" "\xef\x9c\x81"
-          ; separator (); t "Show in Finder" "revealSelected:" "r"; t "Copy Link" "copyLinks:" ""
+          ; separator (); t "Info" "toggleInfo:" "i"; t "Show in Finder" "revealSelected:" "r"; t "Copy Link" "copyLinks:" ""
           ; t "Check Again" "checkSelected:" ""
           ; separator (); backspace "Remove from List" "removeSelected:" 0x100000
           ; backspace "Move to Trash" "trashSelected:" 0x180000 ]

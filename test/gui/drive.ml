@@ -1,6 +1,7 @@
 (* The app, driven by $DRIVE: steps separated by ';', one every 0.5 s.
    sel N | all | none | do SELECTOR | hit N toggle/reveal | button N (in a modal panel)
    type TEXT (into the first responder of the modal panel) | field N TEXT (preferences)
+   tab N (of the Info window) | info (what it shows)
    wait SECONDS | state | time (longest gap between ticks) | key (modal's name) | log TEXT | quit *)
 open Tornado_gui
 open Cocoa
@@ -119,6 +120,20 @@ let step s =
     if not (is_nil w)
     then
       List.iter (fun f -> say "  \"%s\"" (string_of_control f)) (views_of "NSTextField" (get w "contentView"))
+  | "tab" ->
+    List.iter
+      (fun t -> int_ t "selectTabViewItemAtIndex:" (int_of_string rest))
+      (views_of "NSTabView" (get !Inspector.window "contentView"))
+  | "info" ->
+    List.iter (fun (n, f) -> say "  %s: %s" n (string_of_control f)) !Inspector.values;
+    List.iter
+      (fun (k, t) ->
+        Array.iter
+          (fun r ->
+            say "  %c| %s" k
+              (String.concat " | " (List.map (fun c -> Inspector.cell (to_string (get c "identifier")) r) (list_of (get t "tableColumns")))))
+          (Inspector.rows_of k))
+      !Inspector.tables
   | "enabled" ->
     List.iter
       (fun i -> say "  %s %b" (to_string (get i "label")) (get_int i "isEnabled" land 255 <> 0))
