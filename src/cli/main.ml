@@ -82,6 +82,7 @@ let service dir =
          match Engine.trash e with
          | Ok () -> ()
          | Error msg -> send (Dict [ "ev", Str "notrash"; "id", Str v.id; "name", Str v.name; "msg", Str msg ]))
+     | "detail" -> entry (fun e -> send (Dict (("ev", B.Str "detail") :: ("id", Str (Engine.id e)) :: Engine.detail e)))
      | "links" ->
        let ids = List.filter_map (function B.Str s -> Some s | _ -> None) (B.list "ids" v) in
        send

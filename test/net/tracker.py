@@ -20,7 +20,7 @@ class H(http.server.BaseHTTPRequestHandler):
         q = dict((k, v) for k, _, v in (x.partition("=") for x in self.path.partition("?")[2].split("&")))
         peers = announce(urllib.parse.unquote_to_bytes(q["info_hash"]), self.client_address[0], int(q["port"]),
                          q.get("event", ""), q["left"])
-        b = b"d8:intervali60e5:peers%d:%se" % (len(peers), peers)
+        b = b"d8:completei3e10:incompletei4e8:intervali60e5:peers%d:%se" % (len(peers), peers)
         self.send_response(200)
         self.send_header("Content-Length", str(len(b)))
         self.end_headers()
@@ -49,7 +49,7 @@ def udp(port):
             ev = struct.unpack(">I", d[80:84])[0]
             port_ = struct.unpack(">H", d[96:98])[0]
             peers = announce(d[16:36], a[0], port_, ["", "completed", "started", "stopped"][ev], f"{left} udp")
-            s.sendto(struct.pack(">IIIII", 1, tid, 60, 0, 1) + peers, a)
+            s.sendto(struct.pack(">IIIII", 1, tid, 60, 4, 3) + peers, a)
         else:
             s.sendto(struct.pack(">II", 3, tid) + b"bad connection id", a)
 

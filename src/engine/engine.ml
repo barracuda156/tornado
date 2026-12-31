@@ -245,6 +245,12 @@ let link e =
       ~trackers:(List.concat_map (fun (x : Tracker.tier) -> x.urls) t.tiers)
 ;;
 
+let detail e =
+  match e.item with
+  | T t -> T.detail t
+  | W w -> [ "url", B.Str w.url; "dir", Str w.dir; "conns", B.of_int (Web.live w) ]
+;;
+
 let ensure_dir dir =
   (* never recreate the mount point of a volume that is away *)
   if Sys.file_exists dir then Ok ()

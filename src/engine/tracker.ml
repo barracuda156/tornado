@@ -11,7 +11,14 @@ type stats =
   ; left : int64
   }
 
-type reply = (int * (string * int) list, string) result   (* interval, peers *)
+type answer =
+  { interval : int
+  ; peers : (string * int) list
+  ; seeds : int      (* in the whole swarm; -1: not said *)
+  ; leechers : int
+  }
+
+type reply = (answer, string) result
 
 (* words of the tracker, fit to be shown *)
 let text s =
@@ -55,7 +62,10 @@ let http url st ev (k : reply -> unit) =
                  l
              | _ -> []
            in
-           k (Ok (B.int_or 1800 "interval" v, peers @ Net.peers 16 (B.str_or "" "peers6" v))))
+           k
+             (Ok
+                { interval = B.int_or 1800 "interval" v; peers = peers @ Net.peers 16 (B.str_or "" "peers6" v)
+                ; seeds = B.int_or (-1) "complete" v; leechers = B.int_or (-1) "incomplete" v }))
       | exception B.Error _ ->
         k (Error (if i.ok then "the tracker sent an invalid reply" else i.error)))
   in
@@ -145,7 +155,11 @@ let udp url st ev (k : reply -> unit) =
             Buffer.add_string b path)))
       (fun b n ->
         if n < 20 then k (Error "the tracker sent an invalid reply")
-        else k (Ok (u32 b 8, Net.peers (String.length ip) (Bytes.sub_string b 20 (n - 20)))))
+        else
+          k
+            (Ok
+               { interval = u32 b 8; leechers = u32 b 12; seeds = u32 b 16
+               ; peers = Net.peers (String.length ip) (Bytes.sub_string b 20 (n - 20)) }))
   in
   Net.Jobs.resolve host (fun ips ->
     match List.find_opt (fun ip -> List.mem_assoc (String.length ip) !Net.Udp.socks) ips with
@@ -177,10 +191,11 @@ type tier =
   ; mutable known : bool       (* the tracker has seen "started" *)
   ; mutable finished : bool    (* "completed" is still to be told *)
   ; mutable note : string
+  ; mutable last : answer option
   }
 
 let tier urls =
-  { urls; at = 0.; fails = 0; busy = false; known = false; finished = false; note = "" }
+  { urls; at = 0.; fails = 0; busy = false; known = false; finished = false; note = ""; last = None }
 ;;
 
 let update t stats on_peers =
@@ -194,8 +209,9 @@ let update t stats on_peers =
       announce url (stats ()) ev (fun r ->
         t.busy <- false;
         match r with
-        | Ok (interval, peers) ->
+        | Ok ({ interval; peers; _ } as a) ->
           log "%s: %d peers, again in %d s" url (List.length peers) interval;
+          t.last <- Some a;
           if ev = Completed then t.finished <- false;
           t.known <- true;
           t.fails <- 0;

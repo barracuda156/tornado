@@ -47,6 +47,7 @@ and peer =
   ; mutable tor : t option
   ; mutable cand : cand option
   ; mutable pid : string
+  ; mutable client : string  (* as it calls itself *)
   ; mutable fast : bool
   ; mutable ext : bool
   ; mutable x_meta : int     (* the peer's number for ut_metadata, 0: none *)
@@ -665,6 +666,7 @@ let on_extended t p b o n =
       let m = Option.value (B.get "m" v) ~default:(B.Dict []) in
       p.x_meta <- B.int_or 0 "ut_metadata" m land 255;
       p.x_pex <- B.int_or 0 "ut_pex" m land 255;
+      (match B.str "v" v with Some s when s <> "" -> p.client <- Tracker.text s | _ -> ());
       (match B.int "reqq" v with Some q -> p.depth <- max 1 (min 500 q) | None -> ());
       (match B.int "p" v with
        | Some port when p.incoming && port < 65536 && p.cand = None ->
@@ -1008,7 +1010,7 @@ let make_peer fd ip port ~incoming tor cand =
   let n = now () in
   let p =
     { fd; ip; port; incoming; since = n; src = None; inb = Buf.create 2048; outb = Buf.create 512
-    ; chunk = 2048; stage = (if incoming then Shaking else Connecting); tor; cand; pid = ""
+    ; chunk = 2048; stage = (if incoming then Shaking else Connecting); tor; cand; pid = ""; client = ""
     ; fast = false; ext = false; x_meta = 0; x_pex = 0; pex_sent = Hashtbl.create 1; pex_next = n +. 5.; x_size = 0; meta = Buffer.create 0
     ; meta_req = 0.; meta_from = 0.; meta_next = 0.; choked = true; choking = true
     ; interested = false; wants = false; bits = Bytes.empty; nbits = 0; useful = 0
@@ -1340,6 +1342,54 @@ let view t =
        | Some st -> Filename.concat st.dir st.root
        | None -> Filename.concat t.dir (if t.root = "" then t.title else t.root))
   }
+;;
+
+(* the two letters of the usual peer id, -XX1234- *)
+let clients =
+  [ "TR", "Transmission"; "qB", "qBittorrent"; "UT", "\xc2\xb5Torrent"; "UM", "\xc2\xb5Torrent Mac"
+  ; "lt", "rTorrent"; "LT", "libtorrent"; "DE", "Deluge"; "AZ", "Vuze"; "BI", "BiglyBT"; "KT", "KTorrent"
+  ; "BC", "BitComet"; "BT", "BitTorrent"; "XL", "Xunlei"; "A2", "aria2"; "TO", "Tornado"; "WW", "WebTorrent" ]
+;;
+
+let client_name p =
+  if p.client <> "" then p.client
+  else if String.length p.pid = 20 && p.pid.[0] = '-' && p.pid.[7] = '-'
+  then (
+    match List.assoc_opt (String.sub p.pid 1 2) clients with
+    | Some n -> Printf.sprintf "%s %c.%c.%c" n p.pid.[3] p.pid.[4] p.pid.[5]
+    | None -> Tracker.text (String.sub p.pid 1 6))
+  else ""
+;;
+
+(* for the front end, only when it asks *)
+let detail t =
+  let n = npieces t in
+  let peers =
+    List.filter_map
+      (fun p ->
+        if p.stage <> Open then None
+        else
+          Some
+            (B.Dict
+               [ "ip", Str (Net.ip_string p.ip); "port", B.of_int p.port; "client", Str (client_name p)
+               ; "in", B.of_bool p.incoming; "down", B.of_int (Rate.get p.down); "up", B.of_int (Rate.get p.up)
+               ; "part", B.of_int (if n = 0 then 0 else p.nbits * 1000 / n) ]))
+      t.peers
+  in
+  let trackers =
+    List.map
+      (fun (x : Tracker.tier) ->
+        let of_last f = B.of_int (match x.last with Some a -> f a | None -> -1) in
+        B.Dict
+          [ "url", Str (match x.urls with u :: _ -> u | [] -> ""); "note", Str x.note; "ok", B.of_bool x.known
+          ; "busy", B.of_bool x.busy; "next", B.of_int (max 0 (int_of_float (min 1e6 (x.at -. now ()))))
+          ; "seeds", of_last (fun a -> a.seeds); "leechers", of_last (fun a -> a.leechers)
+          ; "peers", of_last (fun a -> List.length a.peers) ])
+      t.tiers
+  in
+  [ "peers", B.List peers; "trackers", B.List trackers; "hash", B.Str (hex t.hash); "dir", Str t.dir
+  ; "pieces", B.of_int n; "piece", B.of_int (match t.info with Some i -> i.piece_length | None -> 0)
+  ; "private", B.of_bool (is_private t); "received", Int t.downloaded; "sent", Int t.uploaded ]
 ;;
 
 let to_b t =
