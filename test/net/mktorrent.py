@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""mktorrent.py OUT.torrent PIECE_KB TRACKER[,TRACKER...] PATH"""
+"""mktorrent.py OUT.torrent PIECE_KB TRACKER[,TRACKER...] PATH [WEB_SERVER...]"""
 import hashlib, os, sys
 
 def enc(v):
@@ -9,7 +9,7 @@ def enc(v):
     if isinstance(v, list): return b"l" + b"".join(map(enc, v)) + b"e"
     return b"d" + b"".join(enc(k) + enc(v[k]) for k in sorted(v)) + b"e"
 
-out, kb, trackers, path = sys.argv[1:]
+out, kb, trackers, path, *webs = sys.argv[1:]
 ps = int(kb) * 1024
 path = path.rstrip("/")
 if os.path.isdir(path):
@@ -36,5 +36,6 @@ tr = trackers.split(",") if trackers != "-" else []
 if tr:
     t["announce"] = tr[0]
     if len(tr) > 1: t["announce-list"] = [[x] for x in tr]
+if webs: t["url-list"] = webs[0] if len(webs) == 1 else webs
 open(out, "wb").write(enc(t))
 print(hashlib.sha1(enc(info)).hexdigest())

@@ -20,7 +20,19 @@ let is_open () = (not (is_nil !window)) && get_int !window "isVisible" land 255 
 let speed n = if n = 0 then "" else Text.speed n
 let count n = if n < 0 then "" else string_of_int n
 
+let web_cell id w =
+  match id, B.str_or "" "note" w, B.int_or 0 "conns" w with
+  | "t:url", _, _ -> B.str_or "" "url" w
+  | "t:note", "", 0 -> "Web server"
+  | "t:note", "", _ -> "Web server, " ^ Text.speed (B.int_or 0 "down" w)
+  | "t:note", s, _ -> s
+  | _ -> ""
+;;
+
 let cell id r =
+  match B.get "web" r with
+  | Some w -> web_cell id w
+  | None ->
   let s k = B.str_or "" k r and i k = B.int_or 0 k r in
   match id with
   | "p:ip" -> Printf.sprintf (if String.contains (s "ip") ':' then "[%s]:%d" else "%s:%d") (s "ip") (i "port")
@@ -73,6 +85,7 @@ let refresh () =
   let set k key = Hashtbl.replace rows k (Array.of_list (B.list key !detail)) in
   set 'p' "peers";
   set 't' "trackers";
+  Hashtbl.replace rows 't' (Array.append (rows_of 't') (Array.of_list (List.map (fun w -> B.Dict [ "web", w ]) (B.list "webs" !detail))));
   List.iter (fun (_, t) -> call t "reloadData") !tables;
   call1 !window "setTitle:"
     (str (match !current with Some v -> v.name ^ " \xe2\x80\x93 Info" | None -> "Info \xe2\x80\x93 nothing selected"))

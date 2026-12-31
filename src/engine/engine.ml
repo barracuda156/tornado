@@ -253,6 +253,7 @@ let link e =
   | T t ->
     Metainfo.magnet ~hash:t.hash ~name:t.title
       ~trackers:(List.concat_map (fun (x : Tracker.tier) -> x.urls) t.tiers)
+      ~webs:(List.map (fun (w : T.web) -> w.w_url) t.webs)
 ;;
 
 let detail e =
@@ -287,6 +288,7 @@ let add_meta ?(ask = false) ?(pick = []) (m : Metainfo.t) dir =
     let known = List.concat_map (fun (x : Tracker.tier) -> x.urls) t.tiers in
     let fresh = List.filter_map (fun l -> match List.filter (fun u -> not (List.mem u known)) l with [] -> None | l -> Some l) m.tiers in
     t.tiers <- t.tiers @ List.map Tracker.tier fresh;
+    T.add_webs t m.webs;
     if t.info = None && m.info <> None
     then (
       T.halt t;
@@ -303,7 +305,7 @@ let add_meta ?(ask = false) ?(pick = []) (m : Metainfo.t) dir =
     (match if ask then Ok () else ensure_dir dir with
      | Error e -> Error e
      | Ok () ->
-       let t = T.create ~pick:(m.pick @ pick) ~hold:ask ~hash:m.hash ~dir ~title:m.title ~info:m.info ~tiers:m.tiers () in
+       let t = T.create ~pick:(m.pick @ pick) ~hold:ask ~webs:m.webs ~hash:m.hash ~dir ~title:m.title ~info:m.info ~tiers:m.tiers () in
        let e = insert (T t) in
        if ask && t.info <> None then !emit (Choose (id e));
        Ok e)
@@ -525,7 +527,7 @@ let share_limit () =
 let tick dt =
   share_limit ();
   T.tick_strays ();
-  List.iter (fun e -> match e.item with T t -> T.tick t dt | W w -> Web.tick w dt) !entries;
+  List.iter (fun e -> match e.item with T t -> Webseed.share t; T.tick t dt; Webseed.tick t dt | W w -> Web.tick w dt) !entries;
   Tracker.udp_tick ();
   Dht.tick ();
   Portmap.tick ();
@@ -561,7 +563,7 @@ let step () =
    | Some (t, c) -> (match t.phase with Checking c' when c' == c -> T.check_step t c (now () +. 0.03) | _ -> ())
    | None -> ());
   List.iter
-    (fun e -> match e.item with W w -> Web.watch w | T t -> if t.exports <> [] then T.export_step t (now () +. 0.03))
+    (fun e -> match e.item with W w -> Web.watch w | T t -> Webseed.pump t; if t.exports <> [] then T.export_step t (now () +. 0.03))
     !entries;
   let n = now () in
   if n -. !last_tick >= 1.

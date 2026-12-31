@@ -128,6 +128,33 @@ and check =
   ; c_ctx : Bytes.t
   }
 
+(* a server that has the files, BEP 19 *)
+and web =
+  { w_url : string
+  ; mutable w_fails : int
+  ; mutable w_at : float     (* not before *)
+  ; mutable w_dead : string  (* why it is not used any more *)
+  ; mutable w_note : string
+  ; mutable w_conns : int
+  ; mutable w_speed : int    (* of the last run, bytes per second *)
+  ; mutable w_runs : run list
+  }
+
+and run =
+  { seed : web
+  ; mutable last : int       (* the pieces up to here are in state 3 *)
+  ; mutable pos : int64      (* the next byte of the torrent to arrive *)
+  ; mutable seg_end : int64  (* where the request under way ends *)
+  ; mutable slot : int
+  ; mutable r_ctx : Bytes.t  (* of the piece under [pos] *)
+  ; mutable r_last : float   (* when something came *)
+  ; r_since : float
+  ; mutable r_got : int
+  ; mutable r_from : int64   (* where the request under way began *)
+  ; r_rate : Rate.t
+  ; mutable r_live : bool
+  }
+
 and phase = Meta | Checking of check | Running | Stopped | Failed of string
 
 (* what the resume file says *)
@@ -154,7 +181,7 @@ and t =
   ; mutable hold : bool          (* wait for the choice of files; nothing touches the disk before *)
   ; mutable saved : saved option
   ; mutable have : Bytes.t
-  ; mutable state : Bytes.t      (* per piece: 0 missing, 1 active, 2 here *)
+  ; mutable state : Bytes.t      (* per piece: 0 missing, 1 active, 2 here, 3 comes from a web server *)
   ; mutable avail : int array
   ; mutable ndone : int
   ; mutable nbytes : int64
@@ -172,6 +199,8 @@ and t =
   ; mutable exports : int list   (* complete files with bytes in the hidden file *)
   ; parts : S.parts
   ; suspect : (int, unit) Hashtbl.t
+  ; mutable webs : web list
+  ; mutable wpaths : string array  (* the files as they appear in addresses; made at first use *)
   ; mutable peers : peer list
   ; known : (string * int, cand) Hashtbl.t
   ; banned : (string, unit) Hashtbl.t
@@ -190,6 +219,7 @@ and t =
   }
 
 let find : (string -> t option) ref = ref (fun _ -> None)
+let stop_webs : (t -> unit) ref = ref ignore
 let find_obf : (string -> t option) ref = ref (fun _ -> None)
 
 (* is the name in use by another transfer in the same folder? *)
@@ -262,6 +292,14 @@ let release t p =
   p.nreqs <- 0;
   List.iter (unask t) l;
   List.iter (fun a -> match a.only with Some q when q == p -> a.only <- None | _ -> ()) t.actives
+;;
+
+(* the pieces are no longer for this peer; the caller looks after them *)
+let withdraw p l =
+  let gone, rest = List.partition (fun r -> List.memq r.a l) p.reqs in
+  p.reqs <- rest;
+  p.nreqs <- List.length rest;
+  List.iter (fun r -> msg p 8 [ r.a.index; r.blk * block; block_size r.a r.blk ]) gone
 ;;
 
 let take p a blk =
@@ -477,6 +515,7 @@ let snapshot t =
 
 (* the network side only; the phase is for the caller to set *)
 let halt t =
+  !stop_webs t;
   t.saved <- snapshot t;
   disconnect t;
   t.actives <- [];
@@ -1571,6 +1610,7 @@ let run t =
     | () ->
       t.phase <- Running;
       t.dirty <- true;
+      List.iter (fun w -> w.w_dead <- ""; w.w_note <- ""; w.w_fails <- 0; w.w_at <- 0.; w.w_conns <- 2) t.webs;
       find_exports t st.info;
       List.iter (fun (x : Tracker.tier) -> x.at <- 0.) t.tiers;
       List.iter (fun p -> if p.stage = Open then adopt t p ~first:false) t.peers)
@@ -1716,6 +1756,7 @@ let set_prio t l =
   match t.info with
   | None -> t.pending <- t.pending @ l; t.dirty <- true; Ok ()
   | Some i ->
+    !stop_webs t;
     let old = Bytes.copy t.prio and was = complete t in
     let need () = match t.st with Some st when t.phase = Running -> space_needed t st | _ -> 0L in
     let before = need () in
@@ -1738,10 +1779,7 @@ let set_prio t l =
           t.gen <- t.gen + 1;
           List.iter
             (fun p ->
-              let gone, l = List.partition (fun r -> List.memq r.a drop) p.reqs in
-              p.reqs <- l;
-              p.nreqs <- List.length l;
-              List.iter (fun r -> msg p 8 [ r.a.index; r.blk * block; block_size r.a r.blk ]) gone;
+              withdraw p drop;
               if p.stage = Open && Bytes.length p.bits > 0
               then (
                 p.useful <- 0;
@@ -1783,17 +1821,26 @@ let export_step t deadline =
     if t.phase = Running then maybe_done t)
 ;;
 
-let create ?(pick = []) ?(hold = false) ~hash ~dir ~title ~info ~tiers () =
+let add_webs t l =
+  let l = List.filter (fun u -> not (List.exists (fun w -> w.w_url = u) t.webs)) l in
+  t.webs
+  <- t.webs
+     @ List.map (fun u -> { w_url = u; w_fails = 0; w_at = 0.; w_dead = ""; w_note = ""; w_conns = 2; w_speed = 0; w_runs = [] }) l
+     |> List.filteri (fun i _ -> i < M.max_webs)
+;;
+
+let create ?(pick = []) ?(hold = false) ?(webs = []) ~hash ~dir ~title ~info ~tiers () =
   let t =
   { hash; obf = Mse.obf hash; dir; title; info = None; st = None; root = ""; tiers = List.map Tracker.tier tiers
   ; phase = Stopped; paused = false; hold; saved = None; have = Bytes.empty; state = Bytes.empty
   ; avail = [||]; ndone = 0; nbytes = 0L; actives = []; untouched = 0; gen = 0; prio = Bytes.empty; want = Bytes.empty
   ; left = 0; fhave = [||]; wsize = 0L; whave = 0L; frev = 1; pending = pick; exports = []; parts = S.no_parts ()
-  ; suspect = Hashtbl.create 4; peers = []; known = Hashtbl.create 64; banned = Hashtbl.create 4
+  ; suspect = Hashtbl.create 4; webs = []; wpaths = [||]; peers = []; known = Hashtbl.create 64; banned = Hashtbl.create 4
   ; t_down = Rate.create (); t_up = Rate.create (); uploaded = 0L; downloaded = 0L; next_dht = 0.
   ; next_choke = 0.; next_lucky = 0.; lucky = None; dirty = true; clean = false; syncing = false; finished_now = false }
   in
   Option.iter (set_info t) info;
+  add_webs t webs;
   t
 ;;
 
@@ -1884,6 +1931,7 @@ let view t =
     | Failed _ -> Failed
   in
   let count f = List.length (List.filter (fun p -> p.stage = Open && f p) t.peers) in
+  let runs = List.concat_map (fun w -> w.w_runs) t.webs in
   { Ipc.id = hex t.hash; name = t.title; web = false; state
   ; total = (match t.info, t.phase with Some i, Checking _ -> i.total | Some _, _ -> t.wsize | None, _ -> -1L)
   ; have =
@@ -1891,8 +1939,8 @@ let view t =
        | Checking c, Some i -> min i.total (pos_of i c.piece)
        | _ -> t.whave)
   ; down = (if state = Seeding then 0 else Rate.get t.t_down); up = Rate.get t.t_up; uploaded = t.uploaded
-  ; peers = count (fun _ -> true)
-  ; senders = count (fun p -> Rate.get p.down > 0)
+  ; peers = count (fun _ -> true) + List.length runs
+  ; senders = count (fun p -> Rate.get p.down > 0) + List.length (List.filter (fun r -> Rate.get r.r_rate > 0) runs)
   ; receivers = count (fun p -> Rate.get p.up > 0)
   ; note =
       (match t.phase with
@@ -1900,7 +1948,11 @@ let view t =
        | (Running | Meta) when t.peers = [] ->
          (match List.find_opt (fun (x : Tracker.tier) -> x.note = "") t.tiers with
           | Some _ -> ""
-          | None -> (match t.tiers with x :: _ -> x.note | [] -> ""))
+          | None ->
+            (match t.tiers, t.webs with
+             | x :: _, _ -> x.note
+             | [], w :: _ -> if w.w_dead <> "" then w.w_dead else w.w_note
+             | [], [] -> ""))
        | _ -> "")
   ; path =
       (match t.st with
@@ -1952,7 +2004,15 @@ let detail t =
           ; "peers", of_last (fun a -> List.length a.peers) ])
       t.tiers
   in
-  [ "peers", B.List peers; "trackers", B.List trackers; "hash", B.Str (hex t.hash); "dir", Str t.dir
+  let webs =
+    List.map
+      (fun w ->
+        B.Dict
+          [ "url", B.Str w.w_url; "note", Str (if w.w_dead <> "" then w.w_dead else w.w_note); "conns", B.of_int (List.length w.w_runs)
+          ; "down", B.of_int (List.fold_left (fun n r -> n + Rate.get r.r_rate) 0 w.w_runs) ])
+      t.webs
+  in
+  [ "peers", B.List peers; "trackers", B.List trackers; "webs", B.List webs; "hash", B.Str (hex t.hash); "dir", Str t.dir
   ; "pieces", B.of_int n; "piece", B.of_int (match t.info with Some i -> i.piece_length | None -> 0)
   ; "private", B.of_bool (is_private t); "received", Int t.downloaded; "sent", Int t.uploaded ]
 ;;
@@ -2026,6 +2086,7 @@ let to_b t =
      ; "root", Str t.root; "paused", B.of_bool t.paused; "sent", Int t.uploaded
      ; ( "tiers"
        , List (List.map (fun (x : Tracker.tier) -> B.List (List.map (fun u -> B.Str u) x.urls)) t.tiers) ) ]
+     @ (if t.webs = [] then [] else [ "webs", B.List (List.map (fun w -> B.Str w.w_url) t.webs) ])
      @ chosen @ resume)
 ;;
 
@@ -2040,7 +2101,7 @@ let of_b v info =
   let tiers = List.filter_map (function B.List l -> Some (strs l) | _ -> None) (B.list "tiers" v) in
   let t =
     create ~hash:(B.str_or "" "hash" v) ~dir:(B.str_or "." "dir" v) ~title:(B.str_or "?" "title" v)
-      ~hold:(B.bool "hold" v) ~info ~tiers ()
+      ~hold:(B.bool "hold" v) ~webs:(M.clean_webs (strs (B.list "webs" v))) ~info ~tiers ()
   in
   (match t.info, B.str "prio" v with
    | Some i, Some p when String.length p = Array.length i.files ->

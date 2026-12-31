@@ -73,12 +73,13 @@ let magnets () =
     (Sys_.hex (M.of_magnet "magnet:?xt=urn:btih:AERUKZ4JVPG66AJDIVTYTK6N54ASGRLH").hash = hex);
   check "no hash" (raises (fun () -> M.of_magnet "magnet:?dn=x"));
   let name = "A&b+c d\xc3\xa9\xe2\x82\xac%=#" and hash = String.init 20 (fun i -> Char.chr (i * 13)) in
-  let link = M.magnet ~hash ~name ~trackers:[ "http://t/a?x=1&y=2+3"; "udp://u:1/announce" ] in
+  let link = M.magnet ~hash ~name ~trackers:[ "http://t/a?x=1&y=2+3"; "udp://u:1/announce" ] ~webs:[ "http://w/a%20b?c=1&d" ] in
   check "magnet starts" (String.sub link 0 20 = "magnet:?xt=urn:btih:");
-  check "magnet has no raw separators" (List.length (String.split_on_char '&' link) = 4 && not (String.contains link ' '));
+  check "magnet has no raw separators" (List.length (String.split_on_char '&' link) = 5 && not (String.contains link ' '));
   let m = M.of_magnet link in
   check "magnet round trip" (m.hash = hash && m.title = name && m.tiers = [ [ "http://t/a?x=1&y=2+3" ]; [ "udp://u:1/announce" ] ]);
-  check "magnet without trackers" ((M.of_magnet (M.magnet ~hash ~name:"x" ~trackers:[])).tiers = []);
+  check "magnet with a web server" (m.webs = [ "http://w/a%20b?c=1&d" ]);
+  check "magnet without trackers" ((M.of_magnet (M.magnet ~hash ~name:"x" ~trackers:[] ~webs:[])).tiers = []);
   check "percent" (M.percent_decode "a%41%zz%4" = "aA%zz%4" && M.percent_decode "%41" = "A")
 ;;
 
@@ -341,6 +342,30 @@ let encryption () =
   Printf.printf "a modular power takes %.2f ms\n" ((Sys_.now () -. t) *. 10.)
 ;;
 
+let webs () =
+  let make ?(list = B.List []) info =
+    M.of_torrent (B.encode (Dict [ "info", B.Dict ([ "piece length", B.Int 16384L; "pieces", Str (String.make 20 'x') ] @ info); "url-list", list ]))
+  in
+  let str s = B.Str s in
+  let one = make ~list:(str "http://h/a b.iso") [ "length", Int 5L; "name", str "a b.iso" ] in
+  let i = Option.get one.info in
+  check "one address" (one.webs = [ "http://h/a%20b.iso" ]);
+  check "one file" (M.web_url i "http://h/x.iso" (M.web_paths i).(0) = "http://h/x.iso");
+  check "one file in a folder" (M.web_url i "http://h/x/" (M.web_paths i).(0) = "http://h/x/a%20b.iso");
+  let file l = B.Dict [ "length", B.Int 5L; "path", List (List.map str l) ] in
+  let many =
+    make ~list:(List [ str "HTTPS://h/d"; str "ftp://h/"; str "http://h/\n/"; str "http://"; str "HTTPS://h/d"; Int 1L; str (" http://h/" ^ String.make 2000 'a'); str "http://g/" ])
+      [ "name", str "50%"; "files", List [ file [ "a"; ""; "\xc3\xbc?.txt" ]; file [ "A"; "\xc3\xbc?.txt" ]; file [ ".." ] ] ]
+  in
+  let i = Option.get many.info in
+  check "several addresses" (many.webs = [ "HTTPS://h/d"; "http://g/" ]);
+  check "several files"
+    (Array.to_list (Array.map (M.web_url i "http://h/d") (M.web_paths i))
+     = [ "http://h/d/50%25/a/%C3%BC%3F.txt"; "http://h/d/50%25/A/%C3%BC%3F.txt"; "http://h/d/50%25/.." ]);
+  check "several files in a folder" (M.web_url i "http://h/d/" (M.web_paths i).(0) = "http://h/d/50%25/a/%C3%BC%3F.txt");
+  check "ws" ((M.of_magnet ("magnet:?xt=urn:btih:" ^ String.make 40 'a' ^ "&ws=http%3A%2F%2Fh%2Fx&ws=udp%3A%2F%2Fh")).webs = [ "http://h/x" ])
+;;
+
 let router () =
   let module P = Portmap in
   let un = M.unhex in
@@ -385,6 +410,6 @@ let router () =
 
 let () =
   let files () = let i = geometry () in chosen i; priorities i in
-  List.iter (fun f -> f ()) [ bencode; metainfo; magnets; sha; network; storage; names; messages; specs; files; encryption; router ];
+  List.iter (fun f -> f ()) [ bencode; metainfo; magnets; sha; network; storage; names; messages; specs; files; encryption; router; webs ];
   if !failed > 0 then exit 1 else print_endline "all passed"
 ;;

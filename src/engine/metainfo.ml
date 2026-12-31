@@ -23,6 +23,7 @@ type t =
   { hash : string
   ; info : info option  (* None: a magnet link *)
   ; tiers : string list list
+  ; webs : string list
   ; title : string
   ; pick : (int * int * int) list   (* first file, last, priority; []: all of them *)
   }
@@ -139,6 +140,43 @@ let clean_tiers l =
     l
 ;;
 
+(* ---- web seeds ---- *)
+
+let max_webs = 20
+
+let clean_webs l =
+  let web s =
+    let low = String.lowercase_ascii (String.sub s 0 (min 8 (String.length s))) in
+    (String.length low > 7 && String.sub low 0 7 = "http://") || low = "https://"
+  in
+  List.fold_left
+    (fun l s ->
+      let s = String.concat "%20" (String.split_on_char ' ' (String.trim s)) in
+      if web s && String.length s <= 2000 && String.for_all (fun c -> c > ' ' && c <> '\127') s && not (List.mem s l) then s :: l else l)
+    [] l
+  |> List.rev |> List.filteri (fun i _ -> i < max_webs)
+;;
+
+(* the files as addresses name them: what the torrent says, not our names *)
+let web_paths i =
+  let v = B.decode i.raw in
+  let name = Net.encode (Option.value (text "name" v) ~default:i.name) in
+  if B.get "files" v = None then [| name |]
+  else
+    B.list "files" v
+    |> List.map (fun f ->
+         let parts = match B.list "path.utf-8" f with [] -> B.list "path" f | l -> l in
+         String.concat "/" (name :: List.filter_map (function B.Str s when s <> "" -> Some (Net.encode s) | _ -> None) parts))
+    |> Array.of_list
+;;
+
+let web_url i base path =
+  let folder = base.[String.length base - 1] = '/' in
+  if i.files.(0).path = "" then if folder then base ^ path else base
+  else if folder then base ^ path
+  else base ^ "/" ^ path
+;;
+
 let of_torrent s =
   let raw = ref "" in
   let v =
@@ -150,7 +188,8 @@ let of_torrent s =
   let strs l = List.filter_map (function B.Str s -> Some s | _ -> None) l in
   let tiers = List.filter_map (function B.List l -> Some (strs l) | _ -> None) (B.list "announce-list" v) in
   let tiers = clean_tiers (tiers @ [ Option.to_list (B.str "announce" v) ]) in
-  { hash = Sys_.Sha1.string !raw; info = Some info; tiers; title = info.name; pick = [] }
+  { hash = Sys_.Sha1.string !raw; info = Some info; tiers; title = info.name; pick = []
+  ; webs = clean_webs (match B.get "url-list" v with Some (Str s) -> [ s ] | Some (List l) -> strs l | _ -> []) }
 ;;
 
 (* "2,5-7", "*=low,1=high", "3=skip": files, counted from [base], and priorities. When files are
@@ -229,9 +268,10 @@ let percent_encode s =
   Buffer.contents b
 ;;
 
-let magnet ~hash ~name ~trackers =
+let magnet ~hash ~name ~trackers ~webs =
   "magnet:?xt=urn:btih:" ^ Sys_.hex hash ^ "&dn=" ^ percent_encode name
   ^ String.concat "" (List.map (fun u -> "&tr=" ^ percent_encode u) trackers)
+  ^ String.concat "" (List.map (fun u -> "&ws=" ^ percent_encode u) webs)
 ;;
 
 let base32 s =
@@ -292,6 +332,7 @@ let of_magnet s =
     let is_tr k = k = "tr" || (String.length k > 3 && String.sub k 0 3 = "tr.") in
     { hash; info = None
     ; tiers = clean_tiers (List.filter_map (fun (k, v) -> if is_tr k then Some [ v ] else None) args)
+    ; webs = clean_webs (List.filter_map (fun (k, v) -> if k = "ws" then Some v else None) args)
     ; title = (match List.assoc_opt "dn" args with Some n -> clean_name (plus n) | None -> Sys_.hex hash)
     ; pick =
         (match List.assoc_opt "so" args with

@@ -9,7 +9,7 @@
 /name/F      Content-Disposition   /redir/F    redirect to /ok/F
 /flaky/F     every other request gets 503
 /slow/F      200 KB/s per connection   /mid/F 4 MB/s"""
-import email.utils, http.server, os, re, socketserver, sys, threading, time
+import email.utils, http.server, os, re, socketserver, sys, threading, time, urllib.parse
 
 root = sys.argv[2]
 count, live, lock = {}, {}, threading.Lock()
@@ -18,7 +18,7 @@ class H(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     def do_GET(self):
         mode, name = self.path.lstrip("/").split("/", 1)
-        name = name.partition("?")[0]
+        name = urllib.parse.unquote(name.partition("?")[0])
         with lock:
             n = count[mode] = count.get(mode, 0) + 1
             live[mode] = live.get(mode, 0) + 1
@@ -36,7 +36,7 @@ class H(http.server.BaseHTTPRequestHandler):
         rng = self.headers.get("Range")
         print(f"{time.time():.1f} {mode} #{n} live={live[mode]} range={rng} if={self.headers.get('If-Range')}", flush=True)
         if mode == "redir":
-            self.send_response(302); self.send_header("Location", "/ok/" + name)
+            self.send_response(302); self.send_header("Location", "/ok/" + urllib.parse.quote(name))
             self.send_header("Content-Length", "0"); self.end_headers(); return
         if (mode == "two" and live[mode] > 2) or (mode == "flaky" and n % 2 == 1): return self.fail(503)
         if mode == "one" and live[mode] > 1: return self.fail(403)
