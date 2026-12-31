@@ -66,11 +66,39 @@ let service dir =
     let entry f = Option.iter f (Option.bind (B.str "id" v) Engine.find) in
     (match B.str_or "" "cmd" v with
      | "add" ->
-       (match Engine.add (B.str_or "" "src" v) (B.str_or !Ctx.settings.dir "dir" v) with
+       (match Engine.add ~ask:(B.bool "ask" v) (B.str_or "" "src" v) (B.str_or !Ctx.settings.dir "dir" v) with
         | Ok _ -> ()
         | Error e -> problem e)
      | "pause" -> entry Engine.pause
-     | "resume" -> entry Engine.resume
+     | "resume" ->
+       entry (fun e ->
+         match e.item, B.str "dir" v with
+         | Engine.T t, Some dir when t.hold && t.root = "" ->
+           (match Engine.ensure_dir dir with
+            | Ok () -> Engine.set_dir t dir; Engine.resume e
+            | Error msg -> problem msg)
+         | _ -> Engine.resume e)
+     | "files" ->
+       entry (fun e ->
+         match e.item with
+         | T t ->
+           let from = B.int_or 0 "from" v in
+           let n, l = Torrent.files t from in
+           send (Dict [ "ev", Str "files"; "id", Str (Engine.id e); "from", B.of_int from; "n", B.of_int n; "files", List l
+                      ; "dir", Str t.dir ])
+         | W _ -> ())
+     | "fstat" ->
+       entry (fun e ->
+         match e.item with
+         | T t -> send (Dict (("ev", B.Str "fstat") :: ("id", Str (Engine.id e)) :: Torrent.file_state t (B.int_or (-1) "rev" v)))
+         | W _ -> ())
+     | "prio" ->
+       entry (fun e ->
+         match e.item with
+         | T t ->
+           (match Engine.set_prio e t (Torrent.ranges (B.list "set" v)) with Ok () -> () | Error msg -> problem msg);
+           send (Dict (("ev", B.Str "fstat") :: ("id", Str (Engine.id e)) :: Torrent.file_state t (-1)))
+         | W _ -> ())
      | "move" ->
        let ids = List.filter_map (function B.Str s -> Some s | _ -> None) (B.list "ids" v) in
        Engine.move ids (B.str_or "" "to" v)
@@ -118,6 +146,7 @@ let service dir =
   (Engine.emit
    := function
       | Finished v -> send (Dict [ "ev", Str "done"; "item", Ipc.view_to_b v ])
+      | Choose id -> send (Dict [ "ev", Str "choose"; "id", Str id ])
       | Problem s -> problem s);
   Engine.on_tick := list;
   tell_settings ();
@@ -170,6 +199,7 @@ let line (v : Ipc.view) =
     | Finished -> "done, " ^ sz v.total
     | Paused -> "stopped"
     | Waiting -> "waiting for its turn"
+    | Choosing -> "waiting for the choice of files"
     | Retrying -> "waiting: " ^ v.note
     | Failed -> v.note
   in
@@ -177,14 +207,59 @@ let line (v : Ipc.view) =
   pct, detail ^ note
 ;;
 
-let run dir seed check sources =
+(* print what is in the torrents and leave *)
+let list_files dir sources =
+  let bad = ref false in
+  let show (i : Metainfo.info) =
+    Printf.printf "%s: %s in %d files\n" i.name (Text.size i.total) (Array.length i.files);
+    Array.iteri
+      (fun k (f : Metainfo.file) -> if not f.pad then Printf.printf "%5d %10s  %s\n" (k + 1) (Text.size f.length) (if f.path = "" then i.name else f.path))
+      i.files;
+    flush stdout
+  in
+  let problem s = prerr_endline ("tornado: " ^ s); bad := true in
+  let links = List.filter Metainfo.is_magnet sources in
+  List.iter
+    (fun s ->
+      if not (Metainfo.is_magnet s)
+      then (
+        match Metainfo.of_torrent (Sys_.read_file s) with
+        | { info = Some i; _ } -> show i
+        | _ -> ()
+        | exception Metainfo.Invalid e -> problem (s ^ ": " ^ e)
+        | exception Sys_error e -> problem e))
+    sources;
+  if links <> []
+  then (
+    let tmp = Filename.temp_dir "tornado" "" in
+    Engine.init ~save_dir:tmp ~settings:{ !Ctx.settings with dir };
+    (Engine.emit := function Problem s -> problem s | _ -> ());
+    List.iter (fun s -> match Engine.add ~ask:true s dir with Ok _ -> () | Error e -> problem e) links;
+    while (not !stop) && !Engine.entries <> [] do
+      Engine.step ();
+      List.iter
+        (fun (e : Engine.entry) ->
+          match e.item with
+          | T { info = Some i; _ } -> show i; Engine.forget e
+          | T { phase = Failed why; _ } -> problem why; Engine.forget e
+          | _ -> ())
+        !Engine.entries
+    done;
+    List.iter Engine.forget !Engine.entries;
+    Array.iter (fun n -> Sys.remove (Filename.concat tmp n)) (Sys.readdir tmp);
+    Unix.rmdir tmp);
+  if !stop then exit 130;
+  if !bad then exit 1
+;;
+
+let run dir seed check pick sources =
   let save = Filename.concat support "cli" in
   Sys_.mkdir_p save;
   let settings = { !Ctx.settings with dir } in
   Engine.init ~save_dir:save ~settings;
   let failed = ref false in
   seeding := seed;
-  (Engine.emit := function Problem s -> prerr_endline ("tornado: " ^ s); failed := true | Finished _ -> ());
+  (Engine.emit := function Problem s -> prerr_endline ("tornado: " ^ s); failed := true | Finished _ | Choose _ -> ());
   let locks = Hashtbl.create 4 in
   let claim id =
     match lock (Filename.concat save (id ^ ".lock")) with
@@ -222,7 +297,13 @@ let run dir seed check sources =
          | Some id when not (claim id) -> ()
          | _ ->
            Option.iter restore id;
-           (match Engine.add s dir with
+           (match Engine.add ~pick s dir with
+            | Ok { item = T ({ info = Some i; _ } as t); _ } when pick <> [] ->
+              let files = Array.length i.files in
+              List.iter
+                (fun (a, _, _) ->
+                  if a >= files then (Printf.eprintf "tornado: %s has only %d files\n%!" t.title files; failed := true))
+                pick
             | Ok _ -> ()
             | Error e -> prerr_endline ("tornado: " ^ e); failed := true))
        sources);
@@ -277,13 +358,20 @@ let run dir seed check sources =
 
 let () =
   let dir = ref "." and seed = ref false and check = ref false and engine = ref false in
-  let state = ref support and sources = ref [] in
+  let state = ref support and sources = ref [] and pick = ref [] and list = ref false in
+  let choose s =
+    match Metainfo.parse_files s with
+    | l -> pick := l
+    | exception Metainfo.Invalid e -> raise (Arg.Bad e)
+  in
   let s = ref { Ipc.defaults with dir = "."; ratio = 0; active = 0 } in
   let spec =
     Arg.align
       [ "-d", Arg.Set_string dir, "DIR  download into DIR (default: the current folder)"
       ; "-s", Arg.Set seed, "  keep seeding when complete, until interrupted"
       ; "-c", Arg.Set check, "  check the files on the disk again first"
+      ; "--list", Arg.Set list, "  show the files in the torrents and leave"
+      ; "--files", Arg.String choose, "SPEC  which files to download: 2,5-7 or 3=skip or '*=low,1=high'"
       ; "--down", Arg.Int (fun n -> s := { !s with down_limit = max 0 n }), "N  limit the download speed to N KB/s"
       ; "--up", Arg.Int (fun n -> s := { !s with up_limit = max 0 n }), "N  limit the upload speed to N KB/s"
       ; "-p", Arg.Int (fun n -> s := { !s with port = n }), "PORT  listen on PORT (default: 51413)"
@@ -306,5 +394,5 @@ let () =
     let dir = if Filename.basename dir = "." then Filename.dirname dir else dir in
     if not (Sys.file_exists dir && Sys.is_directory dir) then (Printf.eprintf "tornado: no folder %s\n" dir; exit 1);
     Ctx.settings := { !s with ratio = (if !seed then -1 else 0) };
-    run dir !seed !check (List.rev !sources))
+    if !list then list_files dir (List.rev !sources) else run dir !seed !check !pick (List.rev !sources))
 ;;

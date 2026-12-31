@@ -11,6 +11,7 @@ type state =
   | Finished
   | Paused
   | Waiting       (* for its turn *)
+  | Choosing      (* for the user to choose the files *)
   | Retrying      (* web download, waiting to try again *)
   | Failed
 
@@ -38,13 +39,14 @@ type settings =
   ; port : int
   ; ratio : int         (* percent; stop seeding there. 0: do not seed, -1: no limit *)
   ; active : int        (* downloads at the same time, 0: no limit *)
+  ; ask : bool          (* for the files and the folder of a new torrent *)
   }
 
-let defaults = { dir = ""; down_limit = 0; up_limit = 0; port = 51413; ratio = 200; active = 5 }
+let defaults = { dir = ""; down_limit = 0; up_limit = 0; port = 51413; ratio = 200; active = 5; ask = true }
 
 let states =
   [ Checking, "check"; Metadata, "meta"; Connecting, "conn"; Downloading, "down"
-  ; Seeding, "seed"; Finished, "done"; Paused, "paused"; Waiting, "wait"; Retrying, "retry"; Failed, "error" ]
+  ; Seeding, "seed"; Finished, "done"; Paused, "paused"; Waiting, "wait"; Choosing, "ask"; Retrying, "retry"; Failed, "error" ]
 ;;
 
 let view_to_b v =
@@ -71,7 +73,8 @@ let view_of_b b =
 let settings_to_b s =
   B.Dict
     [ "dir", Str s.dir; "down", B.of_int s.down_limit; "up", B.of_int s.up_limit
-    ; "port", B.of_int s.port; "ratio", B.of_int s.ratio; "active", B.of_int s.active ]
+    ; "port", B.of_int s.port; "ratio", B.of_int s.ratio; "active", B.of_int s.active
+    ; "ask", B.of_bool s.ask ]
 ;;
 
 let settings_of_b d b =
@@ -80,7 +83,8 @@ let settings_of_b d b =
   ; up_limit = max 0 (B.int_or d.up_limit "up" b)
   ; port = (let p = B.int_or d.port "port" b in if p > 0 && p < 65536 then p else d.port)
   ; ratio = B.int_or d.ratio "ratio" b
-  ; active = max 0 (B.int_or d.active "active" b) }
+  ; active = max 0 (B.int_or d.active "active" b)
+  ; ask = B.int_or (Bool.to_int d.ask) "ask" b <> 0 }
 ;;
 
 let frame v =

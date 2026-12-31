@@ -12,6 +12,8 @@ let set bits i =
   Bytes.unsafe_set bits k (Char.chr (Char.code (Bytes.unsafe_get bits k) lor (0x80 lsr (i land 7))))
 ;;
 
+let u8 b i = Char.code (Bytes.unsafe_get b i)
+let set_u8 b i n = Bytes.unsafe_set b i (Char.unsafe_chr n)
 let bits_for n = Bytes.make ((n + 7) / 8) '\000'
 
 type stage = Connecting | Shaking | Open | Closed
@@ -52,6 +54,7 @@ and peer =
   ; mutable ext : bool
   ; mutable x_meta : int     (* the peer's number for ut_metadata, 0: none *)
   ; mutable x_pex : int      (* the same for ut_pex *)
+  ; mutable up_only : bool   (* it wants nothing more, though it may not have all *)
   ; pex_sent : (string * int, unit) Hashtbl.t
   ; mutable pex_next : float
   ; mutable x_size : int     (* the size of the metadata, as it says *)
@@ -108,11 +111,12 @@ and saved =
   ; s_boot : int64
   ; s_clean : bool
   ; s_files : (int64 * int64) list
+  ; s_pstat : int64 * int64      (* the same of the hidden file *)
   }
 
 and t =
   { hash : string
-  ; dir : string
+  ; mutable dir : string
   ; mutable title : string
   ; mutable info : M.info option
   ; mutable st : S.t option
@@ -120,6 +124,7 @@ and t =
   ; mutable tiers : Tracker.tier list
   ; mutable phase : phase
   ; mutable paused : bool
+  ; mutable hold : bool          (* wait for the choice of files; nothing touches the disk before *)
   ; mutable saved : saved option
   ; mutable have : Bytes.t
   ; mutable state : Bytes.t      (* per piece: 0 missing, 1 active, 2 here *)
@@ -127,9 +132,18 @@ and t =
   ; mutable ndone : int
   ; mutable nbytes : int64
   ; mutable actives : active list
-  ; mutable untouched : int
+  ; mutable untouched : int      (* wanted pieces in state 0 *)
   ; mutable gen : int
-  ; mutable sizes : int64 array  (* of the files on disk, see [reach] *)
+  ; mutable prio : Bytes.t       (* per file: 0 skip, 1 low, 2 normal, 3 high *)
+  ; mutable want : Bytes.t       (* per piece: the highest of its files *)
+  ; mutable left : int           (* wanted pieces that are missing *)
+  ; mutable fhave : int64 array  (* per file: what is here *)
+  ; mutable wsize : int64        (* of the wanted files *)
+  ; mutable whave : int64
+  ; mutable frev : int           (* grows when [prio] or [fhave] change *)
+  ; mutable pending : (int * int * int) list  (* first, last, priority; for when the files are known *)
+  ; mutable exports : int list   (* complete files with bytes in the hidden file *)
+  ; parts : S.parts
   ; suspect : (int, unit) Hashtbl.t
   ; mutable peers : peer list
   ; known : (string * int, cand) Hashtbl.t
@@ -145,15 +159,19 @@ and t =
   ; mutable dirty : bool         (* to be saved *)
   ; mutable clean : bool         (* everything claimed is on the platter *)
   ; mutable syncing : bool
-  ; mutable finished_now : bool
+  ; mutable finished_now : bool  (* to be told, after the exports *)
   }
 
 let find : (string -> t option) ref = ref (fun _ -> None)
 
 (* is the name in use by another transfer in the same folder? *)
 let taken : (string -> string -> bool) ref = ref (fun _ _ -> false)
+let size_text = Text.size
 let npieces t = match t.info with Some i -> i.npieces | None -> 0
-let complete t = match t.info with Some i -> t.ndone = i.npieces | None -> false
+
+(* all that is wanted is here *)
+let complete t = match t.info with Some i -> Bytes.length t.want = i.npieces && t.left = 0 | None -> false
+let settled t = complete t && t.exports = []
 let is_private t = match t.info with Some i -> i.is_private | None -> false
 let storage t = Option.get t.st
 let pos_of (i : M.info) n = Int64.mul (Int64.of_int n) (Int64.of_int i.piece_length)
@@ -189,8 +207,6 @@ let handshake p hash =
 
 (* ---- requests ---- *)
 
-let u8 b i = Char.code (Bytes.unsafe_get b i)
-let set_u8 b i n = Bytes.unsafe_set b i (Char.unsafe_chr n)
 let block_size a blk = if blk = a.nblocks - 1 then a.size - (blk * block) else block
 
 let drop_active t a =
@@ -248,33 +264,48 @@ let activate t (i : M.info) index =
 let max_hole = 268435456L
 
 let reach t (i : M.info) index =
+  let sizes = (storage t).sizes in
   let pos = pos_of i index in
-  let k = S.locate (storage t) pos in
-  let f = i.files.(k) in
-  Int64.compare (Int64.sub pos f.offset) (Int64.add t.sizes.(k) max_hole) <= 0
+  let stop = Int64.add pos (Int64.of_int (M.piece_size i index)) in
+  let rec go k =
+    k >= Array.length i.files
+    || (let f = i.files.(k) in
+        Int64.compare f.offset stop >= 0
+        || if f.pad || f.length = 0L || u8 t.prio k = 0 then go (k + 1)
+           else Int64.compare (Int64.sub pos f.offset) (Int64.add (max 0L sizes.(k)) max_hole) <= 0)
+  in
+  go (M.locate i pos)
 ;;
 
-(* the rarest missing piece the peer has, else the nearest one out of reach *)
+(* Of the missing pieces the peer has: the highest priority first, then the rarest.
+   Those out of reach come last, the nearest first. *)
 let choose t p =
   let i = Option.get t.info in
   let n = i.npieces in
   let start = Random.int n in
-  let best = ref (-1) and rare = ref max_int and far = ref (-1) in
+  let best = ref (-1) and high = ref 0 and rare = ref max_int in
+  let far = ref (-1) and far_high = ref 0 in
+  let top = if t.ndone < 4 then Bytes.fold_left (fun m c -> max m (Char.code c)) 0 t.prio else max_int in
   let k = ref 0 in
   while !k < n do
     let j = start + !k in
     let j = if j >= n then j - n else j in
-    if u8 t.state j = 0 && has p.bits j
+    let w = u8 t.want j in
+    if w > 0 && u8 t.state j = 0 && has p.bits j
     then (
       let av = t.avail.(j) in
-      if av < !rare
+      if w > !high || (w = !high && av < !rare)
       then
         if reach t i j
         then (
           best := j;
+          high := w;
           rare := av;
-          if t.ndone < 4 then k := n)
-        else if !far < 0 || j < !far then far := j);
+          if w = top then k := n)
+        else if w > !far_high || (w = !far_high && j < !far)
+        then (
+          far := j;
+          far_high := w));
     incr k
   done;
   if !best >= 0 then !best else !far
@@ -374,7 +405,7 @@ let close p why =
     | Some c ->
       c.live <- false;
       (match p.tor with
-       | Some t when p.nbits > 0 -> c.seed <- p.nbits = Array.length t.avail
+       | Some t when p.nbits > 0 -> c.seed <- p.up_only || p.nbits = Array.length t.avail
        | _ -> ());
       if was = Open && now () -. p.since > 30. then c.fails <- 0 else c.fails <- c.fails + 1;
       c.due <- now () +. (10. *. (2. ** float_of_int (min 8 c.fails))))
@@ -399,6 +430,7 @@ let snapshot t =
       ; s_boot = !Ctx.boot
       ; s_clean = t.clean
       ; s_files = S.stats st
+      ; s_pstat = S.parts_stat st
       }
 ;;
 
@@ -435,11 +467,116 @@ let ban t p why =
 
 let done_cb : (t -> unit) ref = ref ignore
 
+let real (f : M.file) = (not f.pad) && f.length > 0L
+
 let mark t (i : M.info) index =
   set t.have index;
   set_u8 t.state index 2;
   t.ndone <- t.ndone + 1;
-  t.nbytes <- Int64.add t.nbytes (Int64.of_int (M.piece_size i index))
+  t.nbytes <- Int64.add t.nbytes (Int64.of_int (M.piece_size i index));
+  if u8 t.want index > 0 then t.left <- t.left - 1;
+  M.under i index (fun k _ n ->
+    let n = Int64.of_int n in
+    t.fhave.(k) <- Int64.add t.fhave.(k) n;
+    if u8 t.prio k > 0 && real i.files.(k) then t.whave <- Int64.add t.whave n);
+  t.frev <- t.frev + 1
+;;
+
+(* all that follows from [prio], [state] and [fhave] *)
+let recount t (i : M.info) =
+  Bytes.fill t.want 0 i.npieces '\000';
+  t.wsize <- 0L;
+  t.whave <- 0L;
+  Array.iteri
+    (fun k (f : M.file) ->
+      let w = u8 t.prio k in
+      if w > 0 && real f
+      then (
+        t.wsize <- Int64.add t.wsize f.length;
+        t.whave <- Int64.add t.whave t.fhave.(k);
+        for j = M.first_piece i k to M.last_piece i k do
+          if u8 t.want j < w then set_u8 t.want j w
+        done))
+    i.files;
+  t.left <- 0;
+  t.untouched <- 0;
+  for j = 0 to i.npieces - 1 do
+    if u8 t.want j > 0
+    then (
+      if u8 t.state j <> 2 then t.left <- t.left + 1;
+      if u8 t.state j = 0 then t.untouched <- t.untouched + 1)
+  done;
+  t.frev <- t.frev + 1
+;;
+
+(* wanted, complete, and partly in the hidden file *)
+let to_export t (i : M.info) k = u8 t.prio k > 0 && t.fhave.(k) = i.files.(k).length && S.has_parts t.parts k
+
+let find_exports t (i : M.info) =
+  t.parts.copied <- 0;
+  t.exports
+  <- Hashtbl.fold (fun region _ l -> region / 2 :: l) t.parts.ext []
+     |> List.sort_uniq compare |> List.filter (to_export t i)
+;;
+
+let maybe_done t =
+  if t.finished_now && t.exports = []
+  then (
+    t.finished_now <- false;
+    !done_cb t)
+;;
+
+let say_hello t p =
+  extended p 0
+    (Dict
+       ([ "m", B.Dict (("ut_metadata", B.Int 1L) :: (if is_private t then [] else [ "ut_pex", B.Int 2L ])); "reqq", Int 500L
+        ; "v", Str "Tornado 1.0" ]
+        @ (if !Ctx.port > 0 then [ "p", B.of_int !Ctx.port ] else [])
+        @ (if complete t then [ "upload_only", B.Int 1L ] else [])
+        @ match t.info with
+          | Some i -> [ "metadata_size", B.of_int (String.length i.raw) ]
+          | None -> []))
+    ""
+;;
+
+(* neither side has anything for the other *)
+let both_complete t p = complete t && (p.up_only || p.nbits = npieces t)
+
+(* [complete t] has changed *)
+let tell_complete t =
+  List.iter
+    (fun p ->
+      if p.stage = Open
+      then
+        if both_complete t p then close p "both complete"
+        else if p.ext then say_hello t p)
+    t.peers
+;;
+
+let have_piece t (i : M.info) index =
+  mark t i index;
+  Hashtbl.remove t.suspect index;
+  t.dirty <- true;
+  List.iter
+    (fun p ->
+      if p.stage = Open
+      then
+        if Bytes.length p.bits > 0 && has p.bits index
+        then (
+          p.useful <- p.useful - 1;
+          if p.useful = 0 then update_interest t p)
+        else msg p 4 [ index ])
+    t.peers;
+  if Hashtbl.length t.parts.ext > 0
+  then M.under i index (fun k _ _ -> if to_export t i k && not (List.mem k t.exports) then t.exports <- t.exports @ [ k ]);
+  if complete t
+  then (
+    log "%s: complete" t.title;
+    (* the trackers count complete copies only *)
+    List.iter (fun (x : Tracker.tier) -> x.finished <- t.ndone = i.npieces; x.at <- 0.) t.tiers;
+    t.finished_now <- true;
+    tell_complete t;
+    maybe_done t)
 ;;
 
 let piece_done t a =
@@ -447,28 +584,9 @@ let piece_done t a =
   let ok = Sha1.finish a.ctx = String.sub i.hashes (20 * a.index) 20 in
   if ok
   then (
-    mark t i a.index;
     drop_active t a;
-    Hashtbl.remove t.suspect a.index;
-    t.dirty <- true;
     List.iter (fun p -> p.strikes <- 0) a.from;
-    List.iter
-      (fun p ->
-        if p.stage = Open
-        then
-          if Bytes.length p.bits > 0 && has p.bits a.index
-          then (
-            p.useful <- p.useful - 1;
-            if p.useful = 0 then update_interest t p)
-          else msg p 4 [ a.index ])
-      t.peers;
-    if complete t
-    then (
-      log "%s: complete" t.title;
-      List.iter (fun (x : Tracker.tier) -> x.finished <- true; x.at <- 0.) t.tiers;
-      t.finished_now <- true;
-      List.iter (fun p -> if p.nbits = i.npieces then close p "both complete") t.peers;
-      !done_cb t))
+    have_piece t i a.index)
   else (
     log "%s: piece %d is bad" t.title a.index;
     set_u8 t.state a.index 0;
@@ -502,14 +620,10 @@ let got_block t p index ofs len buf at =
   | Some a
     when ofs mod block = 0 && blk < a.nblocks && len = block_size a blk && u8 a.got blk = 0 ->
     let st = storage t in
-    let i = st.info in
-    let base = pos_of i index in
+    let base = pos_of st.info index in
     (match S.write st (Int64.add base (Int64.of_int ofs)) buf at len with
      | 0 ->
        if t.clean then (t.clean <- false; t.dirty <- true);
-       let k = S.locate st base in
-       let far = Int64.add (Int64.sub base i.files.(k).offset) (Int64.of_int (ofs + len)) in
-       if Int64.compare far t.sizes.(k) > 0 then t.sizes.(k) <- min far i.files.(k).length;
        if u8 a.asked blk = 0 then a.free <- a.free - 1;
        set_u8 a.got blk 1;
        a.ngot <- a.ngot + 1;
@@ -555,10 +669,10 @@ let set_bits t p s =
       then (
         p.nbits <- p.nbits + 1;
         t.avail.(i) <- t.avail.(i) + 1;
-        if u8 t.state i <> 2 then p.useful <- p.useful + 1)
+        if u8 t.state i <> 2 && u8 t.want i > 0 then p.useful <- p.useful + 1)
     done;
     p.scanned <- -1;
-    if complete t && p.nbits = n then close p "both complete" else update_interest t p)
+    if both_complete t p then close p "both complete" else update_interest t p)
 ;;
 
 let set_all t p = set_bits t p (String.make ((npieces t + 7) / 8) '\255')
@@ -573,12 +687,12 @@ let got_have t p i =
       set p.bits i;
       p.nbits <- p.nbits + 1;
       t.avail.(i) <- t.avail.(i) + 1;
-      if u8 t.state i <> 2
+      if u8 t.state i <> 2 && u8 t.want i > 0
       then (
         p.useful <- p.useful + 1;
         p.scanned <- -1;
         update_interest t p)
-      else if complete t && p.nbits = n then close p "both complete"))
+      else if both_complete t p then close p "both complete"))
 ;;
 
 let ready t = t.phase = Running
@@ -663,9 +777,13 @@ let on_extended t p b o n =
   | v, used ->
     if id = 0
     then (
-      let m = Option.value (B.get "m" v) ~default:(B.Dict []) in
-      p.x_meta <- B.int_or 0 "ut_metadata" m land 255;
-      p.x_pex <- B.int_or 0 "ut_pex" m land 255;
+      (* it may come again, with only what has changed *)
+      Option.iter
+        (fun m ->
+          p.x_meta <- B.int_or p.x_meta "ut_metadata" m land 255;
+          p.x_pex <- B.int_or p.x_pex "ut_pex" m land 255)
+        (B.get "m" v);
+      Option.iter (fun n -> p.up_only <- n <> 0) (B.int "upload_only" v);
       (match B.str "v" v with Some s when s <> "" -> p.client <- Tracker.text s | _ -> ());
       (match B.int "reqq" v with Some q -> p.depth <- max 1 (min 500 q) | None -> ());
       (match B.int "p" v with
@@ -675,9 +793,10 @@ let on_extended t p b o n =
           | Some c when not c.live -> c.live <- true; p.cand <- Some c
           | _ -> ())
        | _ -> ());
-      match B.int "metadata_size" v with
-      | Some n when t.info = None && p.x_size = 0 && n > 0 && n <= 8388608 -> p.x_size <- n
-      | _ -> ())
+      (match B.int "metadata_size" v with
+       | Some n when t.info = None && p.x_size = 0 && n > 0 && n <= 8388608 -> p.x_size <- n
+       | _ -> ());
+      if both_complete t p then close p "both complete")
     else if id = 1
     then (
       let i = B.int_or (-1) "piece" v in
@@ -872,17 +991,7 @@ let message t p b o n =
 
 let opened t p =
   p.stage <- Open;
-  if p.ext
-  then
-    extended p 0
-      (Dict
-         ([ "m", B.Dict (("ut_metadata", B.Int 1L) :: (if is_private t then [] else [ "ut_pex", B.Int 2L ])); "reqq", Int 500L
-          ; "v", Str "Tornado 1.0" ]
-          @ (if !Ctx.port > 0 then [ "p", B.of_int !Ctx.port ] else [])
-          @ match t.info with
-            | Some i -> [ "metadata_size", B.of_int (String.length i.raw) ]
-            | None -> []))
-      "";
+  if p.ext then say_hello t p;
   if ready t then adopt t p ~first:true
 ;;
 
@@ -1011,7 +1120,7 @@ let make_peer fd ip port ~incoming tor cand =
   let p =
     { fd; ip; port; incoming; since = n; src = None; inb = Buf.create 2048; outb = Buf.create 512
     ; chunk = 2048; stage = (if incoming then Shaking else Connecting); tor; cand; pid = ""; client = ""
-    ; fast = false; ext = false; x_meta = 0; x_pex = 0; pex_sent = Hashtbl.create 1; pex_next = n +. 5.; x_size = 0; meta = Buffer.create 0
+    ; fast = false; ext = false; x_meta = 0; x_pex = 0; up_only = false; pex_sent = Hashtbl.create 1; pex_next = n +. 5.; x_size = 0; meta = Buffer.create 0
     ; meta_req = 0.; meta_from = 0.; meta_next = 0.; choked = true; choking = true
     ; interested = false; wants = false; bits = Bytes.empty; nbits = 0; useful = 0
     ; early = { e_bits = ""; e_all = false; e_have = [] }; reqs = []; nreqs = 0
@@ -1074,11 +1183,30 @@ let reset t (i : M.info) =
   t.ndone <- 0;
   t.nbytes <- 0L;
   t.actives <- [];
-  t.untouched <- i.npieces;
-  t.gen <- t.gen + 1
+  t.want <- Bytes.make i.npieces '\000';
+  t.fhave <- Array.make (Array.length i.files) 0L;
+  t.exports <- [];
+  t.gen <- t.gen + 1;
+  recount t i
 ;;
 
-let size_text = Text.size
+let apply_prio (i : M.info) prio l =
+  let n = Array.length i.files in
+  List.iter
+    (fun (a, b, w) ->
+      if w >= 0 && w <= 3
+      then for k = max 0 a to min b (n - 1) do if not i.files.(k).pad then set_u8 prio k w done)
+    l
+;;
+
+let set_info t (i : M.info) =
+  t.info <- Some i;
+  t.title <- i.name;
+  if Bytes.length t.prio <> Array.length i.files then t.prio <- Bytes.make (Array.length i.files) '\002';
+  apply_prio i t.prio t.pending;
+  t.pending <- [];
+  reset t i
+;;
 
 let wants_seeding t =
   match !Ctx.settings.ratio with
@@ -1086,25 +1214,53 @@ let wants_seeding t =
   | r when r < 0 -> true
   | r ->
     (match t.info with
-     | Some i -> Int64.to_float t.uploaded *. 100. < Int64.to_float i.total *. float_of_int r
+     | Some _ when t.ndone = 0 -> not (complete t)
+     | Some _ -> Int64.to_float t.uploaded *. 100. < Int64.to_float (max 1L t.whave) *. float_of_int r
      | None -> true)
+;;
+
+(* what the download will still take from the disk; of a file that is not wanted
+   the pieces it shares with its neighbours *)
+let space_needed t (st : S.t) =
+  let i = st.info in
+  let missing j = u8 t.want j > 0 && u8 t.state j <> 2 in
+  let need = ref 0L in
+  let add n = need := Int64.add !need n in
+  Array.iteri
+    (fun k (f : M.file) ->
+      if real f
+      then
+        if u8 t.prio k > 0 then add (max 0L (Int64.sub f.length (max 0L st.sizes.(k))))
+        else if Int64.compare st.sizes.(k) 0L < 0
+        then (
+          let head, tail = M.ends i k in
+          let part region n j = if n > 0 && missing j && not (Hashtbl.mem t.parts.ext region) then add (Int64.of_int n) in
+          part (2 * k) head (M.first_piece i k);
+          part ((2 * k) + 1) tail (M.last_piece i k)))
+    i.files;
+  !need
+;;
+
+(* Some message when it does not fit *)
+let no_space t need =
+  let free = free_space t.dir in
+  if need > 0L && Int64.compare free 0L >= 0 && Int64.compare need free > 0
+  then Some (Printf.sprintf "Not enough disk space: %s needed, %s free" (size_text need) (size_text free))
+  else None
 ;;
 
 let run t =
   let st = storage t in
-  t.sizes <- Array.of_list (List.map (fun (n, _) -> max 0L n) (S.stats st));
-  let need = if complete t then 0L else S.space_needed st in
-  let free = free_space t.dir in
-  if need > 0L && Int64.compare free 0L >= 0 && Int64.compare need free > 0
-  then
-    fail t
-      (Printf.sprintf "Not enough disk space: %s needed, %s free" (size_text need) (size_text free))
-  else (
-    match S.create_empty st with
+  if t.parts.pend = 0L then S.drop_parts st;
+  match no_space t (if complete t then 0L else space_needed t st) with
+  | Some e -> fail t e
+  | None ->
+    (match S.create_empty st with
     | exception Unix.Unix_error (e, _, _) -> fail t (Unix.error_message e)
     | () ->
       t.phase <- Running;
       t.dirty <- true;
+      find_exports t st.info;
       List.iter (fun (x : Tracker.tier) -> x.at <- 0.) t.tiers;
       List.iter (fun p -> if p.stage = Open then adopt t p ~first:false) t.peers)
 ;;
@@ -1112,7 +1268,7 @@ let run t =
 let restore_parts t (i : M.info) parts =
   List.iter
     (fun (index, got) ->
-      if index >= 0 && index < i.npieces && u8 t.state index = 0
+      if index >= 0 && index < i.npieces && u8 t.state index = 0 && u8 t.want index > 0
       then (
         let a = activate t i index in
         if String.length got = a.nblocks
@@ -1135,6 +1291,7 @@ let restore_parts t (i : M.info) parts =
 
 let start t =
   t.paused <- false;
+  if t.info <> None then t.hold <- false;
   match t.info with
   | None -> t.phase <- Meta; List.iter (fun (x : Tracker.tier) -> x.at <- 0.) t.tiers
   | Some i ->
@@ -1142,34 +1299,40 @@ let start t =
     then fail t (Printf.sprintf "The folder %s is not available" t.dir)
     else (
       if t.root = "" && !taken t.dir i.name then t.root <- S.unique ~taken:!taken t.dir i.name;
-      let st = S.create i t.dir (if t.root = "" then i.name else t.root) in
+      let st = S.create ~prio:t.prio ~parts:t.parts i t.dir (if t.root = "" then i.name else t.root) in
       t.st <- Some st;
       reset t i;
       (* all that is on the disk, not only what was recorded: hashing beats fetching *)
       let check () = t.phase <- Checking { piece = 0; off = 0; c_ctx = Sha1.start () } in
       let stats = S.stats st in
+      let here (n, _) = Int64.compare n 0L > 0 in
       match t.saved with
       | Some s when String.length s.s_bits = Bytes.length t.have && List.length s.s_files = List.length stats ->
         let some = String.exists (fun c -> c <> '\000') s.s_bits in
-        if some && List.for_all (fun (n, _) -> Int64.compare n 0L <= 0) stats
+        if some && List.exists here s.s_files && not (List.exists2 (fun a b -> here a && here b) s.s_files stats)
         then fail t "The files are missing; check again to download them anew"
         else if
-          if s.s_clean
-          then List.for_all2 (fun (a, m) (b, k) -> a = b && m = k) s.s_files stats
-          else
-            Ctx.same_boot s.s_boot
-            && List.for_all2 (fun (a, _) (b, _) -> Int64.compare b a >= 0) s.s_files stats
+          let was = s.s_pstat :: s.s_files and now = S.parts_stat st :: stats in
+          if Hashtbl.length t.parts.ext > 0 && not (here (List.hd now)) then false
+          else if s.s_clean then was = now
+          else Ctx.same_boot s.s_boot && List.for_all2 (fun (a, _) (b, _) -> Int64.compare b a >= 0) was now
         then (
           let bits = Bytes.of_string s.s_bits in
           for k = 0 to i.npieces - 1 do
-            if has bits k then (mark t i k; t.untouched <- t.untouched - 1)
+            if has bits k then mark t i k
           done;
+          recount t i;
           restore_parts t i s.s_parts;
           t.clean <- s.s_clean;
           t.root <- st.root;
           run t)
         else check ()
-      | _ -> if S.any_file st then check () else (t.root <- st.root; run t))
+      | _ ->
+        if S.any_file st then check ()
+        else (
+          t.root <- st.root;
+          S.drop_parts st;
+          run t))
 ;;
 
 let recheck t =
@@ -1192,13 +1355,13 @@ let check_step t c deadline =
       live := false;
       log "%s: checked, %d of %d pieces" t.title t.ndone i.npieces;
       t.clean <- false;
-      t.untouched <- i.npieces - t.ndone;
+      recount t i;
       (* files of another download under the same name are not ours to overwrite *)
       if t.root = "" && t.ndone = 0
       then (
         t.root <- S.unique ~taken:!taken t.dir i.name;
         S.close st;
-        t.st <- Some (S.create i t.dir t.root))
+        t.st <- Some (S.create ~prio:t.prio ~parts:t.parts i t.dir t.root))
       else if t.root = "" then t.root <- st.root;
       run t)
     else (
@@ -1236,14 +1399,94 @@ let pause t =
   t.dirty <- true
 ;;
 
-let create ~hash ~dir ~title ~info ~tiers =
-  { hash; dir; title; info; st = None; root = ""; tiers = List.map Tracker.tier tiers
-  ; phase = Stopped; paused = false; saved = None; have = Bytes.empty; state = Bytes.empty
-  ; avail = [||]; ndone = 0; nbytes = 0L; actives = []; untouched = 0; gen = 0; sizes = [||]
+(* ---- choosing files ---- *)
+
+let set_prio t l =
+  match t.info with
+  | None -> t.pending <- t.pending @ l; t.dirty <- true; Ok ()
+  | Some i ->
+    let old = Bytes.copy t.prio and was = complete t in
+    let need () = match t.st with Some st when t.phase = Running -> space_needed t st | _ -> 0L in
+    let before = need () in
+    apply_prio i t.prio l;
+    if Bytes.equal old t.prio then Ok ()
+    else (
+      recount t i;
+      let after = need () in
+      match if Int64.compare after before > 0 then no_space t after else None with
+      | Some e ->
+        Bytes.blit old 0 t.prio 0 (Bytes.length old);
+        recount t i;
+        Error e
+      | None ->
+        if t.phase = Running
+        then (
+          let drop, keep = List.partition (fun a -> u8 t.want a.index = 0) t.actives in
+          t.actives <- keep;
+          List.iter (fun a -> set_u8 t.state a.index 0) drop;
+          t.gen <- t.gen + 1;
+          List.iter
+            (fun p ->
+              let gone, l = List.partition (fun r -> List.memq r.a drop) p.reqs in
+              p.reqs <- l;
+              p.nreqs <- List.length l;
+              List.iter (fun r -> msg p 8 [ r.a.index; r.blk * block; block_size r.a r.blk ]) gone;
+              if p.stage = Open && Bytes.length p.bits > 0
+              then (
+                p.useful <- 0;
+                for j = 0 to i.npieces - 1 do
+                  if has p.bits j && u8 t.state j <> 2 && u8 t.want j > 0 then p.useful <- p.useful + 1
+                done;
+                update_interest t p))
+            t.peers;
+          (match S.create_empty (storage t) with () -> () | exception Unix.Unix_error _ -> ());
+          find_exports t i;
+          if complete t <> was
+          then (
+            tell_complete t;
+            if was
+            then (
+              List.iter (fun (x : Tracker.tier) -> x.at <- 0.) t.tiers;
+              t.next_dht <- 0.;
+              Hashtbl.iter (fun _ c -> if c.seed then c.due <- 0.) t.known));
+          List.iter (fun p -> fill t p) t.peers);
+        t.dirty <- true;
+        Ok ())
+;;
+
+let export_step t deadline =
+  let rec go () =
+    match t.exports with
+    | k :: rest when now () < deadline ->
+      (match S.export (storage t) k ~max:1048576 with
+       | Done -> t.exports <- rest; go ()
+       | More -> go ()
+       | Failed e -> fail t (errno_text e))
+    | _ -> ()
+  in
+  if t.exports <> [] && t.phase = Running
+  then (
+    t.clean <- false;
+    t.dirty <- true;
+    go ();
+    if t.phase = Running then maybe_done t)
+;;
+
+let create ?(pick = []) ?(hold = false) ~hash ~dir ~title ~info ~tiers () =
+  let t =
+  { hash; dir; title; info = None; st = None; root = ""; tiers = List.map Tracker.tier tiers
+  ; phase = Stopped; paused = false; hold; saved = None; have = Bytes.empty; state = Bytes.empty
+  ; avail = [||]; ndone = 0; nbytes = 0L; actives = []; untouched = 0; gen = 0; prio = Bytes.empty; want = Bytes.empty
+  ; left = 0; fhave = [||]; wsize = 0L; whave = 0L; frev = 1; pending = pick; exports = []; parts = S.no_parts ()
   ; suspect = Hashtbl.create 4; peers = []; known = Hashtbl.create 64; banned = Hashtbl.create 4
   ; t_down = Rate.create (); t_up = Rate.create (); uploaded = 0L; downloaded = 0L; next_dht = 0.
   ; next_choke = 0.; next_lucky = 0.; lucky = None; dirty = true; clean = false; syncing = false; finished_now = false }
+  in
+  Option.iter (set_info t) info;
+  t
 ;;
+
+let choose_cb : (t -> unit) ref = ref ignore
 
 let () =
   got_metadata
@@ -1252,10 +1495,15 @@ let () =
        | exception M.Invalid e -> fail t e
        | i ->
          log "%s: got the metadata, %d pieces" t.title i.npieces;
-         t.info <- Some i;
-         t.title <- i.name;
+         set_info t i;
          if i.is_private then t.next_dht <- infinity;
-         start t
+         if t.hold
+         then (
+           ignore (stop_trackers t ignore);
+           halt t;
+           t.phase <- Stopped;
+           !choose_cb t)
+         else start t
 ;;
 
 (* ---- once a second ---- *)
@@ -1268,7 +1516,7 @@ let tick t dt =
   Rate.tick t.t_up dt;
   match t.phase with
   | Stopped | Failed _ | Checking _ -> ()
-  | Running when complete t && not (wants_seeding t) ->
+  | Running when settled t && not (wants_seeding t) ->
     ignore (stop_trackers t ignore);
     halt t;
     t.phase <- Stopped
@@ -1314,17 +1562,21 @@ let view t =
     match t.phase with
     | Meta -> Metadata
     | Checking _ -> Checking
-    | Running -> if complete t then Seeding else Downloading
-    | Stopped -> if complete t && not t.paused then Finished else Paused
+    | Running -> if settled t then Seeding else Downloading
+    | Stopped ->
+      if t.paused then Paused
+      else if t.hold && t.info <> None then Choosing
+      else if complete t then Finished
+      else Paused
     | Failed _ -> Failed
   in
   let count f = List.length (List.filter (fun p -> p.stage = Open && f p) t.peers) in
   { Ipc.id = hex t.hash; name = t.title; web = false; state
-  ; total = (match t.info with Some i -> i.total | None -> -1L)
+  ; total = (match t.info, t.phase with Some i, Checking _ -> i.total | Some _, _ -> t.wsize | None, _ -> -1L)
   ; have =
       (match t.phase, t.info with
        | Checking c, Some i -> min i.total (pos_of i c.piece)
-       | _ -> t.nbytes)
+       | _ -> t.whave)
   ; down = (if state = Seeding then 0 else Rate.get t.t_down); up = Rate.get t.t_up; uploaded = t.uploaded
   ; peers = count (fun _ -> true)
   ; senders = count (fun p -> Rate.get p.down > 0)
@@ -1392,23 +1644,82 @@ let detail t =
   ; "private", B.of_bool (is_private t); "received", Int t.downloaded; "sent", Int t.uploaded ]
 ;;
 
+(* a page of the file list: path, length, padding *)
+let files t from =
+  match t.info with
+  | None -> 0, []
+  | Some i ->
+    let n = Array.length i.files in
+    let from = max 0 (min from n) in
+    ( n
+    , Array.sub i.files from (min 1000 (n - from))
+      |> Array.map (fun (f : M.file) ->
+           B.List [ Str (if f.path = "" then i.name else f.path); Int f.length; B.of_bool f.pad ])
+      |> Array.to_list )
+;;
+
+(* what changes in it: 8 bytes per file say how much is here *)
+let file_state t rev =
+  ("rev", B.of_int t.frev)
+  ::
+  (if rev = t.frev then []
+   else (
+     let b = Bytes.create (8 * Array.length t.fhave) in
+     Array.iteri (fun k n -> Bytes.set_int64_be b (8 * k) n) t.fhave;
+     [ "prio", Str (Bytes.to_string t.prio); "have", Str (Bytes.unsafe_to_string b) ]))
+;;
+
 let to_b t =
   let resume =
     match (match t.phase with Running -> snapshot t | _ -> t.saved) with
     | None -> []
     | Some s ->
+      (* what is in the hidden file is kept apart: older versions do not know of it *)
+      let hidden = match t.info with Some i -> S.pieces_in_parts i t.parts | None -> Hashtbl.create 1 in
+      let bits = Bytes.of_string s.s_bits in
+      let pbits = Bytes.make (Bytes.length bits) '\000' in
+      Hashtbl.iter
+        (fun j () ->
+          if j lsr 3 < Bytes.length bits && has bits j
+          then (
+            set pbits j;
+            let b = u8 bits (j lsr 3) in
+            set_u8 bits (j lsr 3) (b land lnot (0x80 lsr (j land 7)))))
+        hidden;
+      let parts l = B.List (List.map (fun (i, g) -> B.List [ B.of_int i; Str g ]) l) in
+      let apart, plain = List.partition (fun (j, _) -> Hashtbl.mem hidden j) s.s_parts in
       [ ( "resume"
         , B.Dict
-            [ "bits", Str s.s_bits; "boot", Int s.s_boot; "clean", B.of_bool s.s_clean
-            ; "files", List (List.map (fun (a, b) -> B.List [ Int a; Int b ]) s.s_files)
-            ; "parts", List (List.map (fun (i, g) -> B.List [ B.of_int i; Str g ]) s.s_parts) ] ) ]
+            ([ "bits", B.Str (Bytes.to_string bits); "boot", Int s.s_boot; "clean", B.of_bool s.s_clean
+             ; "files", List (List.map (fun (a, b) -> B.List [ Int a; Int b ]) s.s_files); "parts", parts plain ]
+             @
+             if Hashtbl.length hidden = 0 then []
+             else
+               [ "pbits", B.Str (Bytes.to_string pbits); "xparts", parts apart
+               ; "pstat", List [ Int (fst s.s_pstat); Int (snd s.s_pstat) ] ]) ) ]
+  in
+  let chosen =
+    (if Bytes.exists (fun c -> c <> '\002') t.prio then [ "prio", B.Str (Bytes.to_string t.prio) ] else [])
+    @ (if t.hold then [ "hold", B.Int 1L ] else [])
+    @ (if t.pending = [] then []
+       else [ "pending", B.List (List.map (fun (a, b, w) -> B.List [ B.of_int a; B.of_int b; B.of_int w ]) t.pending) ])
+    @
+    if Hashtbl.length t.parts.ext = 0 then []
+    else
+      [ "ext", B.List (Hashtbl.fold (fun r at l -> B.List [ B.of_int r; Int at ] :: l) t.parts.ext []); "pend", Int t.parts.pend ]
   in
   B.Dict
     ([ "kind", B.Str "torrent"; "hash", Str t.hash; "dir", Str t.dir; "title", Str t.title
      ; "root", Str t.root; "paused", B.of_bool t.paused; "sent", Int t.uploaded
      ; ( "tiers"
        , List (List.map (fun (x : Tracker.tier) -> B.List (List.map (fun u -> B.Str u) x.urls)) t.tiers) ) ]
-     @ resume)
+     @ chosen @ resume)
+;;
+
+(* [first, last, priority]; the largest numbers do not fit an int on 32 bits *)
+let ranges l =
+  let int n = Int64.to_int (max (-1L) (min n (Int64.of_int max_int))) in
+  List.filter_map (function B.List [ Int a; Int b; Int w ] -> Some (int a, int b, int w) | _ -> None) l
 ;;
 
 let of_b v info =
@@ -1416,35 +1727,48 @@ let of_b v info =
   let tiers = List.filter_map (function B.List l -> Some (strs l) | _ -> None) (B.list "tiers" v) in
   let t =
     create ~hash:(B.str_or "" "hash" v) ~dir:(B.str_or "." "dir" v) ~title:(B.str_or "?" "title" v)
-      ~info ~tiers
+      ~hold:(B.bool "hold" v) ~info ~tiers ()
   in
+  (match t.info, B.str "prio" v with
+   | Some i, Some p when String.length p = Array.length i.files ->
+     Bytes.iteri (fun k _ -> set_u8 t.prio k (min 3 (Char.code p.[k]))) t.prio
+   | _ -> ());
+  t.pending <- ranges (B.list "pending" v);
+  let regions = 2 * match t.info with Some i -> Array.length i.files | None -> 0 in
+  List.iter
+    (function
+      | B.List [ Int r; Int at ] when Int64.compare r (Int64.of_int regions) < 0 && r >= 0L && at >= 0L ->
+        Hashtbl.replace t.parts.ext (Int64.to_int r) at
+      | _ -> ())
+    (B.list "ext" v);
+  if Hashtbl.length t.parts.ext > 0 then t.parts.pend <- B.int64_or 0L "pend" v;
   t.root <- B.str_or "" "root" v;
   t.uploaded <- B.int64_or 0L "sent" v;
   t.paused <- B.bool "paused" v;
   (match B.get "resume" v with
    | None -> ()
    | Some r ->
+     let parts k = List.filter_map (function B.List [ Int a; Str b ] -> Some (Int64.to_int a, b) | _ -> None) (B.list k r) in
+     let bits = B.str_or "" "bits" r and pbits = B.str_or "" "pbits" r in
+     let both k c = if k < String.length pbits then Char.chr (Char.code c lor Char.code pbits.[k]) else c in
      t.saved
      <- Some
-          { s_bits = B.str_or "" "bits" r
+          { s_bits = String.mapi both bits
           ; s_boot = B.int64_or 0L "boot" r
           ; s_clean = B.bool "clean" r
           ; s_files =
               List.filter_map (function B.List [ Int a; Int b ] -> Some (a, b) | _ -> None) (B.list "files" r)
-          ; s_parts =
-              List.filter_map
-                (function B.List [ Int a; Str b ] -> Some (Int64.to_int a, b) | _ -> None)
-                (B.list "parts" r) });
+          ; s_parts = parts "parts" @ parts "xparts"
+          ; s_pstat = (match B.list "pstat" r with [ Int a; Int b ] -> a, b | _ -> -1L, 0L) });
   (* what a paused transfer shows until it is resumed *)
   (match t.info, t.saved with
    | Some i, Some r when String.length r.s_bits = (i.npieces + 7) / 8 ->
      let bits = Bytes.of_string r.s_bits in
      for k = 0 to i.npieces - 1 do
-       if has bits k
-       then (
-         t.ndone <- t.ndone + 1;
-         t.nbytes <- Int64.add t.nbytes (Int64.of_int (M.piece_size i k)))
-     done
-   | _ -> ());
+       if has bits k then mark t i k
+     done;
+     recount t i
+   | Some i, _ -> recount t i
+   | None, _ -> ());
   t
 ;;

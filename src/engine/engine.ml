@@ -16,6 +16,7 @@ type entry =
 
 type event =
   | Finished of Ipc.view
+  | Choose of string         (* the files of this transfer are known *)
   | Problem of string
 
 let entries : entry list ref = ref []
@@ -44,7 +45,9 @@ let save e =
        e.info_saved <- true
      | _ -> ());
     write_atomic (file e ".item") (B.encode v);
-    match e.item with T t -> t.dirty <- false | W w -> w.dirty <- false
+    match e.item with
+    | T t -> t.dirty <- false; Option.iter Storage.collect t.st
+    | W w -> w.dirty <- false
   with Unix.Unix_error (err, _, _) -> log "cannot save: %s" (Unix.error_message err)
 ;;
 
@@ -61,7 +64,17 @@ let save_dht () =
   with Unix.Unix_error _ -> ()
 ;;
 
+(* None while it is not known whether the files under the torrent's name are its own *)
+let own_files (t : T.t) =
+  match t.info with
+  | Some i when t.root <> "" -> Some (match t.st with Some st -> st | None -> Storage.create ~prio:t.prio ~parts:t.parts i t.dir t.root)
+  | _ -> None
+;;
+
 let forget e =
+  (match e.item with
+   | T t when Hashtbl.length t.parts.ext > 0 -> Option.iter Storage.drop_parts (own_files t)
+   | _ -> ());
   entries := List.filter (fun x -> x != e) !entries;
   List.iter (fun x -> try Unix.unlink (file e x) with Unix.Unix_error _ -> ()) [ ".item"; ".info" ]
 ;;
@@ -163,7 +176,10 @@ let move ids where =
 
 let begin_item e =
   match e.item with
-  | T t -> if t.paused then t.phase <- Stopped else start e
+  | T t ->
+    if t.paused || (t.hold && t.info <> None) then t.phase <- Stopped
+    else if t.hold then start_now e
+    else start e
   | W w -> if not w.paused then start e
 ;;
 
@@ -188,6 +204,7 @@ let insert item =
 ;;
 
 let resume e =
+  (match e.item with T t -> t.hold <- false | W _ -> ());
   if e.queued then start_now e
   else (
     match e.item with
@@ -204,13 +221,6 @@ let pause e =
   e.queued <- false;
   (match e.item with T t -> T.pause t | W w -> Web.pause w);
   save e
-;;
-
-(* None while it is not known whether the files under the torrent's name are its own *)
-let own_files (t : T.t) =
-  match t.info with
-  | Some i when t.root <> "" -> Some (match t.st with Some st -> st | None -> Storage.create i t.dir t.root)
-  | _ -> None
 ;;
 
 let remove e ~files =
@@ -259,7 +269,19 @@ let ensure_dir dir =
   else Error (Printf.sprintf "The folder %s is not available" dir)
 ;;
 
-let add_meta (m : Metainfo.t) dir =
+(* it may be complete and stopped, and then has more to do *)
+let set_prio e (t : T.t) l =
+  let r = T.set_prio t l in
+  if r = Ok () && t.phase = Stopped && not (t.paused || t.hold || e.queued || T.complete t) then start e;
+  r
+;;
+
+(* a new place, as long as nothing is on the disk *)
+let set_dir (t : T.t) dir =
+  if t.hold && t.root = "" && dir <> t.dir then (t.dir <- dir; t.dirty <- true)
+;;
+
+let add_meta ?(ask = false) ?(pick = []) (m : Metainfo.t) dir =
   match find (hex m.hash) with
   | Some ({ item = T t; _ } as e) ->
     let known = List.concat_map (fun (x : Tracker.tier) -> x.urls) t.tiers in
@@ -268,17 +290,23 @@ let add_meta (m : Metainfo.t) dir =
     if t.info = None && m.info <> None
     then (
       T.halt t;
-      t.info <- m.info;
-      t.title <- m.title;
+      Option.iter (T.set_info t) m.info;
       if not (t.paused || e.queued) then T.start t);
     t.dirty <- true;
-    Ok e
+    (* a link that names files wants them too, not only them *)
+    let skipped = List.filter (fun (_, _, w) -> w > 0) m.pick |> List.concat_map (fun (a, b, _) ->
+      List.filter_map (fun k -> if k >= a && k <= b && T.u8 t.prio k = 0 then Some (k, k, 2) else None)
+        (List.init (Bytes.length t.prio) Fun.id)) in
+    Result.map (fun () -> e) (match skipped @ pick with [] -> Ok () | l -> set_prio e t l)
   | Some e -> Ok e
   | None ->
-    (match ensure_dir dir with
+    (match if ask then Ok () else ensure_dir dir with
      | Error e -> Error e
      | Ok () ->
-       Ok (insert (T (T.create ~hash:m.hash ~dir ~title:m.title ~info:m.info ~tiers:m.tiers))))
+       let t = T.create ~pick:(m.pick @ pick) ~hold:ask ~hash:m.hash ~dir ~title:m.title ~info:m.info ~tiers:m.tiers () in
+       let e = insert (T t) in
+       if ask && t.info <> None then !emit (Choose (id e));
+       Ok e)
 ;;
 
 let is_url s =
@@ -297,21 +325,21 @@ let add_web url dir =
   | None -> (match ensure_dir dir with Error e -> Error e | Ok () -> Ok (insert (W (Web.create ~id:i ~url ~dir))))
 ;;
 
-let add_torrent_data s dir =
+let add_torrent_data ?ask ?pick s dir =
   match Metainfo.of_torrent s with
-  | m -> add_meta m dir
+  | m -> add_meta ?ask ?pick m dir
   | exception Metainfo.Invalid e -> Error e
 ;;
 
 (* a torrent file, a magnet link or an address *)
-let add src dir =
+let add ?ask ?pick src dir =
   let src = String.trim src in
   if Metainfo.is_magnet src
-  then (match Metainfo.of_magnet src with m -> add_meta m dir | exception Metainfo.Invalid e -> Error e)
+  then (match Metainfo.of_magnet src with m -> add_meta ?ask ?pick m dir | exception Metainfo.Invalid e -> Error e)
   else if is_url src then add_web src dir
   else (
     match read_file src with
-    | s -> Result.map_error (fun e -> Filename.basename src ^ ": " ^ e) (add_torrent_data s dir)
+    | s -> Result.map_error (fun e -> Filename.basename src ^ ": " ^ e) (add_torrent_data ?ask ?pick s dir)
     | exception (Sys_error _ | End_of_file) -> Error (Printf.sprintf "%s cannot be read" src))
 ;;
 
@@ -342,7 +370,7 @@ let settle e (t : T.t) k =
     Storage.sync st (fun () ->
       t.syncing <- false;
       (match t.saved with
-       | Some s when t.phase <> Running -> t.saved <- Some { s with s_clean = true; s_files = Storage.stats st }
+       | Some s when t.phase <> Running -> t.saved <- Some { s with s_clean = true; s_files = Storage.stats st; s_pstat = Storage.parts_stat st }
        | _ -> t.clean <- true);
       if List.memq e !entries then save e;
       k ())
@@ -437,6 +465,7 @@ let init ~save_dir ~settings =
            | W w -> w.dir = dir && w.phase <> Web.Done && low w.name = low name)
          !entries);
   T.done_cb := on_torrent_done;
+  T.choose_cb := (fun t -> !emit (Choose (hex t.hash)));
   Web.done_cb := on_web_done;
   listen settings.port
 ;;
@@ -506,7 +535,7 @@ let step () =
   if Ctx.down.per_s > 0 then Limit.refill Ctx.down;
   if Ctx.up.per_s > 0 then Limit.refill Ctx.up;
   let ms =
-    if check <> None then 0
+    if check <> None || List.exists (fun e -> match e.item with T t -> t.exports <> [] && t.phase = T.Running | W _ -> false) !entries then 0
     else if not (Limit.ok Ctx.down && Limit.ok Ctx.up) then 30
     else 250
   in
@@ -515,7 +544,9 @@ let step () =
   (match check with
    | Some (t, c) -> (match t.phase with Checking c' when c' == c -> T.check_step t c (now () +. 0.03) | _ -> ())
    | None -> ());
-  List.iter (fun e -> match e.item with W w -> Web.watch w | T _ -> ()) !entries;
+  List.iter
+    (fun e -> match e.item with W w -> Web.watch w | T t -> if t.exports <> [] then T.export_step t (now () +. 0.03))
+    !entries;
   let n = now () in
   if n -. !last_tick >= 1.
   then (

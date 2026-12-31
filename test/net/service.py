@@ -39,12 +39,12 @@ def dec(s, i=0):
 
 
 class Engine:
-    def __init__(self, tornado, state, port=18100, args=(), echo=False):
+    def __init__(self, tornado, state, port=18100, args=(), echo=False, stderr=None):
         self.echo = echo
         os.makedirs(state, exist_ok=True)
         self.proc = subprocess.Popen(
             [tornado, "--engine", "--state", state, "--listen", "127.0.0.1", "--no-dht", "-p", str(port), *args],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr)
         self.cond = threading.Condition()
         self.items, self.events, self.alive = [], [], True
         self.free = -1

@@ -166,7 +166,141 @@ let messages () =
   check "frames in pieces" (!got = [ B.Int 2L; Str "one" ])
 ;;
 
+let geometry () =
+  (* 40, 10, 14 (padding), 0, 100, 5 bytes in pieces of 32, stretched to the smallest legal size *)
+  let k n = Int64.of_int (n * 1024) in
+  let pad = [ "attr", B.Str "p" ] in
+  let i =
+    M.parse_info
+      (B.encode
+         (Dict
+            [ "name", B.Str "g"; "piece length", Int 32768L; "pieces", Str (String.make (20 * 6) 'h')
+            ; "files", List [ file (k 40) [ "a" ]; file (k 10) [ "b" ]; file ~attr:pad (k 14) [ ".pad"; "14" ]; file 0L [ "e" ]
+                            ; file (k 100) [ "c" ]; file (k 5) [ "d" ] ] ]))
+  in
+  let ends k' = let a, b = M.ends i k' in a / 1024, b / 1024 in
+  check "a file from a border" (ends 0 = (0, 8));
+  check "a file inside one piece" (ends 1 = (10, 0));
+  check "a tail behind whole pieces" (ends 4 = (0, 4));
+  check "the last file" (ends 5 = (5, 0));
+  check "pieces of a file" (M.first_piece i 4 = 2 && M.last_piece i 4 = 5);
+  let l = ref [] in
+  M.under i 1 (fun f at n -> l := (f, Int64.to_int at / 1024, n / 1024) :: !l);
+  check "files under a piece" (List.rev !l = [ 0, 32, 8; 1, 0, 10; 2, 0, 14 ]);
+  i
+;;
+
+let chosen i =
+  let dir = Filename.temp_dir "tornado" "" in
+  let n = Int64.to_int i.M.total in
+  let data = Bytes.init n (fun k -> Char.chr ((k * 7) lxor (k lsr 8) land 255)) in
+  (* the padding is zeros *)
+  Bytes.fill data (50 * 1024) (14 * 1024) '\000';
+  let prio = Bytes.of_string "\002\000\002\002\000\002" and parts = Storage.no_parts () in
+  let make () = Storage.create ~prio ~parts i dir "g" in
+  let st = make () in
+  let ok = ref true in
+  let piece p =
+    let ofs = p * 32768 in
+    let len = min 32768 (n - ofs) in
+    if Storage.write st (Int64.of_int ofs) data ofs len <> 0 then ok := false
+  in
+  List.iter piece [ 5; 1; 0 ];
+  Storage.create_empty st;
+  let is k = Sys.file_exists (Storage.path st k) in
+  let back = Bytes.create 32768 in
+  let same st p =
+    let ofs = p * 32768 in
+    let len = min 32768 (n - ofs) in
+    Storage.read st (Int64.of_int ofs) back 0 len = 0 && Bytes.sub back 0 len = Bytes.sub data ofs len
+  in
+  check "writes" !ok;
+  check "only chosen files" (is 0 && (not (is 1)) && (not (is 4)) && is 5);
+  check "sizes" (st.sizes.(0) = 40960L && st.sizes.(1) = -1L && st.sizes.(5) = 5120L);
+  check "reads" (same st 0 && same st 1 && same st 5);
+  let c = Sys_.Sha1.start () in
+  check "hash" (Storage.hash st c 32768L 32768 = 0 && Sys_.Sha1.finish c = Sys_.Sha1.string (Bytes.sub_string data 32768 32768));
+  check "the size of the hidden file" (fst (Storage.parts_stat st) = 14336L);
+  check "pieces in it" (List.sort compare (Hashtbl.fold (fun p () l -> p :: l) (Storage.pieces_in_parts i parts) []) = [ 1; 5 ]);
+  Storage.close st;
+  let st = make () in
+  check "reads later" (same st 1 && same st 5);
+  Bytes.set prio 1 '\002';
+  check "in steps" (Storage.export st 1 ~max:0 = More);
+  check "to its end" (Storage.export st 1 ~max:1048576 = Done);
+  check "exported" (is 1 && (Unix.stat (Storage.path st 1)).st_size = 10240 && not (Storage.has_parts parts 1));
+  check "reads the file" (same st 1);
+  Storage.collect st;
+  check "still needed" (fst (Storage.parts_stat st) > 0L);
+  Bytes.set prio 4 '\002';
+  List.iter piece [ 2; 3; 4 ];
+  check "nothing goes there any more" (Hashtbl.length parts.ext = 1);
+  check "the rest" (Storage.export st 4 ~max:1048576 = Done);
+  Storage.collect st;
+  check "gone" (fst (Storage.parts_stat st) = -1L);
+  Storage.close st;
+  Bytes.fill prio 0 6 '\000';
+  let st = make () in
+  Unix.truncate (Storage.path st 4) 1000;
+  let st = { st with sizes = Array.copy st.sizes } in
+  st.sizes.(4) <- 1000L;
+  ignore (Storage.write st (Int64.of_int (5 * 32768)) data (5 * 32768) (n - (5 * 32768)));
+  check "a short file is not stretched" ((Unix.stat (Storage.path st 4)).st_size = 1000);
+  Storage.delete st;
+  check "all deleted" (Sys.readdir dir = [||]);
+  Unix.rmdir dir
+;;
+
+let priorities (i : M.info) =
+  let t = Torrent.create ~pick:[ 1, 1, 0; 4, 5, 3 ] ~hash:(String.make 20 'x') ~dir:"/nonexistent" ~title:"g" ~info:(Some i) ~tiers:[] () in
+  let k n = Int64.of_int (n * 1024) in
+  check "wanted pieces" (Bytes.to_string t.want = "\002\002\003\003\003\003" && t.left = 6 && t.untouched = 6);
+  check "wanted size" (t.wsize = k 145 && t.whave = 0L);
+  check "skip" (Torrent.set_prio t [ 4, max_int, 0 ] = Ok () && t.left = 2 && t.wsize = k 40);
+  Torrent.mark t i 0;
+  Torrent.mark t i 2;
+  check "marks" (t.left = 1 && t.whave = k 32 && t.fhave.(4) = k 32 && t.ndone = 2 && not (Torrent.complete t));
+  Torrent.mark t i 1;
+  check "complete" (Torrent.complete t && t.whave = t.wsize);
+  let same (a : Torrent.t) (b : Torrent.t) =
+    a.prio = b.prio && a.want = b.want && a.left = b.left && a.fhave = b.fhave && a.wsize = b.wsize && a.whave = b.whave
+    && a.ndone = b.ndone && a.nbytes = b.nbytes && a.untouched = b.untouched
+  in
+  Hashtbl.replace t.parts.ext 2 512L;
+  t.parts.pend <- 10752L;
+  t.saved
+  <- Some
+       { s_bits = Bytes.to_string t.have; s_parts = [ 3, "\001\000"; 1, "\000\001" ]; s_boot = 1L; s_clean = true
+       ; s_files = [ 1L, 2L ]; s_pstat = 3L, 4L };
+  let v = Torrent.to_b t in
+  let u = Torrent.of_b (B.decode (B.encode v)) (Some i) in
+  Torrent.recount t i;
+  check "saved and loaded" (same t u && u.saved = t.saved);
+  check "the hidden file is saved" (Hashtbl.find_opt u.parts.ext 2 = Some 512L && u.parts.pend = 10752L);
+  let r = Option.get (B.get "resume" v) in
+  check "older versions do not trust it" (B.str "bits" r = Some "\160" && B.str "pbits" r = Some "\064" && List.length (B.list "parts" r) = 1);
+  let old = Option.get (B.get "resume" v) in
+  let strip keys = function B.Dict d -> B.Dict (List.filter (fun (k, _) -> not (List.mem k keys)) d) | v -> v in
+  let v = B.Dict (List.map (fun (k, x) -> k, if k = "resume" then strip [ "pbits"; "xparts"; "pstat" ] old else x)
+                    (match strip [ "prio"; "ext"; "pend" ] v with B.Dict d -> d | _ -> [])) in
+  let u = Torrent.of_b v (Some i) in
+  check "an old record" (Bytes.for_all (( = ) '\002') u.prio && u.ndone = 2 && u.left = 4);
+  check "everything again" (Torrent.set_prio t [ 0, max_int, 2 ] = Ok () && t.left = 3 && t.wsize = k 155)
+;;
+
+let specs () =
+  let p = M.parse_files in
+  check "files" (p "2,5-7" = [ 0, max_int, 0; 1, 1, 2; 4, 6, 2 ]);
+  check "levels" (p "*=low,1=high" = [ 0, max_int, 1; 0, 0, 3 ]);
+  check "skip" (p "3=skip" = [ 2, 2, 0 ]);
+  check "open range" (p "3-" = [ 0, max_int, 0; 2, max_int, 2 ]);
+  List.iter (fun s -> check (Printf.sprintf "refuses %S" s) (raises (fun () -> p s))) [ ""; "0"; "x"; "3-2"; "1=top"; "-3"; "1,,2"; "0x3" ];
+  let m = M.of_magnet ("magnet:?xt=urn:btih:" ^ String.make 40 'a' ^ "&so=0,2,4-6") in
+  check "files of a link" (m.pick = [ 0, max_int, 0; 0, 0, 2; 2, 2, 2; 4, 6, 2 ])
+;;
+
 let () =
-  List.iter (fun f -> f ()) [ bencode; metainfo; magnets; sha; network; storage; names; messages ];
+  let files () = let i = geometry () in chosen i; priorities i in
+  List.iter (fun f -> f ()) [ bencode; metainfo; magnets; sha; network; storage; names; messages; specs; files ];
   if !failed > 0 then exit 1 else print_endline "all passed"
 ;;

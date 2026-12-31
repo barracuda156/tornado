@@ -24,6 +24,7 @@ type t =
   ; info : info option  (* None: a magnet link *)
   ; tiers : string list list
   ; title : string
+  ; pick : (int * int * int) list   (* first file, last, priority; []: all of them *)
   }
 
 exception Invalid of string
@@ -149,7 +150,42 @@ let of_torrent s =
   let strs l = List.filter_map (function B.Str s -> Some s | _ -> None) l in
   let tiers = List.filter_map (function B.List l -> Some (strs l) | _ -> None) (B.list "announce-list" v) in
   let tiers = clean_tiers (tiers @ [ Option.to_list (B.str "announce" v) ]) in
-  { hash = Sys_.Sha1.string !raw; info = Some info; tiers; title = info.name }
+  { hash = Sys_.Sha1.string !raw; info = Some info; tiers; title = info.name; pick = [] }
+;;
+
+(* "2,5-7", "*=low,1=high", "3=skip": files, counted from [base], and priorities. When files are
+   named without a priority the others are skipped. *)
+let parse_files ?(base = 1) s =
+  let bad () = invalid (Printf.sprintf "%S does not name files" s) in
+  let number s =
+    match int_of_string_opt s with
+    | Some n when n >= base && String.for_all (function '0' .. '9' -> true | _ -> false) s -> n - base
+    | _ -> bad ()
+  in
+  let item x =
+    let range, level =
+      match String.index_opt x '=' with
+      | None -> x, None
+      | Some i ->
+        ( String.sub x 0 i
+        , Some
+            (match String.sub x (i + 1) (String.length x - i - 1) with
+             | "skip" -> 0 | "low" -> 1 | "normal" -> 2 | "high" -> 3 | _ -> bad ()) )
+    in
+    let a, b =
+      match range, String.index_opt range '-' with
+      | "*", _ -> 0, max_int
+      | _, None -> let n = number range in n, n
+      | _, Some i ->
+        let last = String.sub range (i + 1) (String.length range - i - 1) in
+        number (String.sub range 0 i), if last = "" then max_int else number last
+    in
+    if b < a then bad ();
+    a, b, level
+  in
+  let l = List.map item (String.split_on_char ',' s) in
+  (if List.exists (fun (_, _, w) -> w = None) l then [ 0, max_int, 0 ] else [])
+  @ List.map (fun (a, b, w) -> a, b, Option.value w ~default:2) l
 ;;
 
 let unhex_char c =
@@ -256,11 +292,66 @@ let of_magnet s =
     let is_tr k = k = "tr" || (String.length k > 3 && String.sub k 0 3 = "tr.") in
     { hash; info = None
     ; tiers = clean_tiers (List.filter_map (fun (k, v) -> if is_tr k then Some [ v ] else None) args)
-    ; title = (match List.assoc_opt "dn" args with Some n -> clean_name (plus n) | None -> Sys_.hex hash) }
+    ; title = (match List.assoc_opt "dn" args with Some n -> clean_name (plus n) | None -> Sys_.hex hash)
+    ; pick =
+        (match List.assoc_opt "so" args with
+         | Some s -> (try parse_files ~base:0 s with Invalid _ -> [])
+         | None -> []) }
 ;;
 
 let piece_size i n =
   let pl = Int64.of_int i.piece_length in
   let start = Int64.mul (Int64.of_int n) pl in
   Int64.to_int (min pl (Int64.sub i.total start))
+;;
+
+(* ---- which bytes belong to which file ---- *)
+
+(* the last file that starts at or before [pos] *)
+let locate i pos =
+  let rec go lo hi =
+    if lo >= hi then lo
+    else (
+      let mid = (lo + hi + 1) / 2 in
+      if Int64.compare i.files.(mid).offset pos <= 0 then go mid hi else go lo (mid - 1))
+  in
+  go 0 (Array.length i.files - 1)
+;;
+
+(* [f file position_in_file offset length] over the files under a range, until it returns other than 0 *)
+let iter i pos len f =
+  let rec go k pos ofs len =
+    if len = 0 then 0
+    else (
+      let file = i.files.(k) in
+      let at = Int64.sub pos file.offset in
+      let left = Int64.sub file.length at in
+      if Int64.compare left 0L <= 0 then go (k + 1) pos ofs len
+      else (
+        let n = Int64.to_int (min left (Int64.of_int len)) in
+        match f k at ofs n with
+        | 0 -> go (k + 1) (Int64.add pos (Int64.of_int n)) (ofs + n) (len - n)
+        | e -> e))
+  in
+  go (locate i pos) pos 0 len
+;;
+
+let piece_pos i n = Int64.mul (Int64.of_int n) (Int64.of_int i.piece_length)
+let under i piece f = ignore (iter i (piece_pos i piece) (piece_size i piece) (fun k at _ n -> f k at n; 0))
+let piece_at i pos = Int64.to_int (Int64.div pos (Int64.of_int i.piece_length))
+let first_piece i k = piece_at i i.files.(k).offset
+let last_piece i k = piece_at i (Int64.pred (Int64.add i.files.(k).offset i.files.(k).length))
+
+(* How many bytes at the start and at the end of a file, that is not empty, lie in a piece
+   it shares with a neighbour. A file inside one piece is all start or all end. *)
+let ends i k =
+  let { offset; length; _ } = i.files.(k) in
+  let pl = Int64.of_int i.piece_length in
+  let stop = Int64.add offset length in
+  let head = if Int64.rem offset pl = 0L then 0L else min length (Int64.sub (piece_pos i (first_piece i k + 1)) offset) in
+  let tail =
+    if head = length || Int64.rem stop pl = 0L || stop = i.total then 0L
+    else Int64.sub stop (max offset (piece_pos i (last_piece i k)))
+  in
+  Int64.to_int head, Int64.to_int tail
 ;;

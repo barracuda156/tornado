@@ -352,7 +352,7 @@ let save_prefs () =
       ; up_limit = num p.p_up s.up_limit
       ; port = num p.p_port s.port
       ; ratio = snd (List.nth ratios (max 0 (get_int p.p_ratio "indexOfSelectedItem")))
-      ; active = num p.p_active s.active }
+      ; active = num p.p_active s.active; ask = s.ask }
     in
     if Sys.file_exists s.dir && Sys.is_directory s.dir
     then (

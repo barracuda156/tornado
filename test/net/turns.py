@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""queue.py TORNADO: how many download at once, in which order, and what a restart keeps.
+"""turns.py TORNADO: how many download at once, in which order, and what a restart keeps.
 Needs webroot/f.bin."""
 import os, shutil, subprocess, sys, time
 os.chdir(os.path.dirname(os.path.abspath(__file__)))

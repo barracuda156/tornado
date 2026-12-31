@@ -63,6 +63,7 @@ let below (v : Ipc.view) =
   | Finished -> "Complete"
   | Paused -> "Paused"
   | Waiting -> "Waiting for other downloads"
+  | Choosing -> "Choose the files to download"
   | Failed -> v.note
 ;;
 
@@ -139,11 +140,11 @@ let reveal_image =
 let can_pause (v : Ipc.view) =
   match v.state with
   | Checking | Metadata | Connecting | Downloading | Seeding | Retrying | Waiting -> true
-  | Finished | Paused | Failed -> false
+  | Finished | Paused | Failed | Choosing -> false
 ;;
 
 let can_resume (v : Ipc.view) =
-  match v.state with Paused | Failed | Waiting -> true | Finished -> not v.web | _ -> false
+  match v.state with Paused | Failed | Waiting | Choosing -> true | Finished -> not v.web | _ -> false
 ;;
 
 (* the button: a waiting transfer is started at once *)
