@@ -83,7 +83,23 @@ let on_list v =
 (* ---- commands ---- *)
 
 let command_on views c = List.iter (fun (v : Ipc.view) -> Link.command c [ "id", B.Str v.id ]) views
-let add src = Link.command "add" [ "src", B.Str src ]
+
+let add src =
+  let ask = match !settings with Some (s : Ipc.settings) -> s.ask | None -> true in
+  Link.command "add" [ "src", B.Str src; "ask", B.of_bool ask ]
+;;
+
+(* one that waits for the choice of files gets its window instead *)
+let resume l =
+  let asking, l = List.partition (fun (v : Ipc.view) -> v.state = Choosing) l in
+  List.iter (fun (v : Ipc.view) -> Files.open_ v.id ~asking:true) asking;
+  command_on l "resume"
+;;
+
+let has_files (v : Ipc.view) = (not v.web) && v.state <> Metadata
+let show_files () =
+  List.iter (fun (v : Ipc.view) -> if has_files v then Files.open_ v.id ~asking:(v.state = Choosing)) (selection ())
+;;
 
 let is_link s =
   let low = String.lowercase_ascii s in
@@ -188,7 +204,7 @@ let move where =
     [ "ids", B.List (List.map (fun (v : Ipc.view) -> B.Str v.id) (selection ())); "to", Str where ]
 ;;
 
-let toggle (v : Ipc.view) = command_on [ v ] (if Row.offers_pause v then "pause" else "resume")
+let toggle (v : Ipc.view) = if Row.offers_pause v then command_on [ v ] "pause" else resume [ v ]
 
 let clicked () =
   match view (get_int !table "clickedRow") with
@@ -217,11 +233,14 @@ let clicked () =
 
 let on_event v =
   match B.str_or "" "ev" v with
-  | "list" -> restarts := 0; on_list v; Inspector.follow (selection ())
+  | "list" -> restarts := 0; on_list v; Inspector.follow (selection ()); Files.follow !views; Files.tick ()
   | "detail" -> Inspector.answer v
+  | "files" -> Files.on_files v
+  | "fstat" -> Files.on_state v
+  | "choose" -> Files.open_ (B.str_or "" "id" v) ~asking:true
   | "settings" ->
     settings := Option.map (Ipc.settings_of_b Ipc.defaults) (B.get "s" v)
-  | "error" -> ignore (alert "The transfer could not be added" (B.str_or "" "msg" v) [ "OK" ])
+  | "error" -> ignore (alert (B.str_or "The transfer could not be added" "title" v) (B.str_or "" "msg" v) [ "OK" ])
   | "done" ->
     if not (get_int (app ()) "isActive" land 255 <> 0)
     then (
@@ -242,7 +261,7 @@ let poll () =
   if (not alive) && not !quitting
   then (
     incr restarts;
-    if !restarts <= 3 then Link.start ()
+    if !restarts <= 3 then (Files.forget_state (); Link.start ())
     else
       ignore
         (alert ~style:2 "The download engine has stopped"
@@ -261,68 +280,52 @@ type prefs =
   ; p_port : Objc.object_t
   ; p_ratio : Objc.object_t
   ; p_active : Objc.object_t
+  ; p_ask : Objc.object_t
   }
 
 let prefs : prefs option ref = ref None
 let ratios = [ "Do not seed", 0; "Until ratio 1", 100; "Until ratio 2", 200; "Until ratio 3", 300; "Forever", -1 ]
 
-let button target title action x y w =
-  let b = alloc NSButton.self |> NSButton.initWithFrame (rect x y w 28.) in
-  call1 b "setTitle:" (str title);
-  int_ b "setBezelStyle:" 1;
-  b |> NSControl.setTarget target;
-  b |> NSControl.setAction (selector action);
-  b
-;;
-
-let make_window title w h mask =
-  let win =
-    alloc NSWindow.self
-    |> NSWindow.initWithContentRect (rect 0. 0. w h) ~styleMask:mask ~backing:_NSBackingStoreBuffered
-         ~defer:false
-  in
-  call1 win "setTitle:" (str title);
-  flag win "setReleasedWhenClosed:" false;
-  win
-;;
-
 let make_prefs target =
-  let win = make_window "Preferences" 460. 270. 3 in
+  let rows = 7 in
+  let height = 66. +. (34. *. float_of_int rows) in
+  let win = make_window "Preferences" 460. height 3 in
   let content = get win "contentView" in
   let add v = call1 content "addSubview:" v; v in
-  let row i text = ignore (add (label ~right:true text 12. (232. -. (34. *. float_of_int i)) 150.)) in
-  let y i = 229. -. (34. *. float_of_int i) in
+  let row i text = ignore (add (label ~right:true text 12. (height -. 38. -. (34. *. float_of_int i)) 150.)) in
+  let y i = height -. 41. -. (34. *. float_of_int i) in
   row 0 "Download to:";
-  row 1 "Download limit:";
-  row 2 "Upload limit:";
-  row 3 "Seed torrents:";
-  row 4 "Downloads at once:";
-  row 5 "Port for peers:";
+  row 2 "Download limit:";
+  row 3 "Upload limit:";
+  row 4 "Seed torrents:";
+  row 5 "Downloads at once:";
+  row 6 "Port for peers:";
   let dir = add (field 170. (y 0) 190. 22.) in
   int_ (get dir "cell") "setLineBreakMode:" 5;
   ignore (add (button target "Choose\xe2\x80\xa6" "chooseFolder:" 362. (y 0 -. 4.) 92.));
-  let down = add (field 170. (y 1) 70. 22.) in
-  ignore (add (label "KB/s  (0: no limit)" 246. (y 1 +. 3.) 180.));
-  let up = add (field 170. (y 2) 70. 22.) in
+  let ask = add (check "Choose files and folder for each torrent" 168. (y 1 +. 6.) 280.) in
+  let down = add (field 170. (y 2) 70. 22.) in
   ignore (add (label "KB/s  (0: no limit)" 246. (y 2 +. 3.) 180.));
+  let up = add (field 170. (y 3) 70. 22.) in
+  ignore (add (label "KB/s  (0: no limit)" 246. (y 3 +. 3.) 180.));
   let ratio =
     add
       (Objc.(
          msg_send ~self:(alloc (cls "NSPopUpButton")) ~cmd:(selector "initWithFrame:pullsDown:")
            ~typ:(CoreGraphics.CGRect.t @-> bool @-> returning id))
-         (rect 168. (y 3 -. 2.) 160. 26.) false)
+         (rect 168. (y 4 -. 2.) 160. 26.) false)
   in
   List.iter (fun (t, _) -> call1 ratio "addItemWithTitle:" (str t)) ratios;
-  let active = add (field 170. (y 4) 70. 22.) in
-  ignore (add (label "(0: no limit)" 246. (y 4 +. 3.) 180.));
-  let port = add (field 170. (y 5) 70. 22.) in
-  ignore (add (label "used after a restart" 246. (y 5 +. 3.) 180.));
+  let active = add (field 170. (y 5) 70. 22.) in
+  ignore (add (label "(0: no limit)" 246. (y 5 +. 3.) 180.));
+  let port = add (field 170. (y 6) 70. 22.) in
+  ignore (add (label "used after a restart" 246. (y 6 +. 3.) 180.));
   let ok = add (button target "Save" "savePreferences:" 362. 12. 86.) in
   call1 ok "setKeyEquivalent:" (str "\r");
   let cancel = add (button target "Cancel" "closePreferences:" 274. 12. 86.) in
   call1 cancel "setKeyEquivalent:" (str "\027");
   call win "center";
-  { p_window = win; p_dir = dir; p_down = down; p_up = up; p_port = port; p_ratio = ratio; p_active = active }
+  { p_window = win; p_dir = dir; p_down = down; p_up = up; p_port = port; p_ratio = ratio; p_active = active; p_ask = ask }
 ;;
 
 let show_prefs target =
@@ -336,6 +339,7 @@ let show_prefs target =
     set p.p_up (string_of_int s.up_limit);
     set p.p_port (string_of_int s.port);
     set p.p_active (string_of_int s.active);
+    int_ p.p_ask "setState:" (Bool.to_int s.ask);
     let rec index i = function [] -> 2 | (_, r) :: l -> if r = s.ratio then i else index (i + 1) l in
     int_ p.p_ratio "selectItemAtIndex:" (index 0 ratios);
     call1 p.p_window "makeKeyAndOrderFront:" nil
@@ -352,7 +356,7 @@ let save_prefs () =
       ; up_limit = num p.p_up s.up_limit
       ; port = num p.p_port s.port
       ; ratio = snd (List.nth ratios (max 0 (get_int p.p_ratio "indexOfSelectedItem")))
-      ; active = num p.p_active s.active; ask = s.ask }
+      ; active = num p.p_active s.active; ask = get_int p.p_ask "state" = 1 }
     in
     if Sys.file_exists s.dir && Sys.is_directory s.dir
     then (
@@ -391,6 +395,7 @@ let enabled item =
     | "resumeAll:" -> any Row.can_resume (Array.to_list !views)
     | "removeSelected:" | "trashSelected:" | "revealSelected:" | "copyLinks:" -> selection () <> []
     | "moveUp:" | "moveDown:" -> selection () <> [] && Array.length !views > 1
+    | "showFiles:" -> any has_files (selection ())
     | "checkSelected:" -> any (fun (v : Ipc.view) -> not v.web) (selection ())
     | "paste:" -> links (pasteboard_text (general ())) <> []
     | _ -> true)
@@ -474,9 +479,11 @@ let controller_class =
          ; action "openAddress:" (fun _ _ -> open_address ())
          ; action "paste:" (fun _ _ -> paste ())
          ; action "pauseSelected:" (fun _ _ -> command_on (List.filter Row.can_pause (selection ())) "pause")
-         ; action "resumeSelected:" (fun _ _ -> command_on (List.filter Row.can_resume (selection ())) "resume")
+         ; action "resumeSelected:" (fun _ _ -> resume (List.filter Row.can_resume (selection ())))
+         ; action "showFiles:" (fun _ _ -> show_files ())
          ; action "pauseAll:" (fun _ _ -> command_on (List.filter Row.can_pause (Array.to_list !views)) "pause")
-         ; action "resumeAll:" (fun _ _ -> command_on (List.filter Row.can_resume (Array.to_list !views)) "resume")
+         ; action "resumeAll:" (fun _ _ ->
+             command_on (List.filter (fun (v : Ipc.view) -> Row.can_resume v && v.state <> Choosing) (Array.to_list !views)) "resume")
          ; action "checkSelected:" (fun _ _ -> command_on (selection ()) "check")
          ; action "revealSelected:" (fun _ _ -> List.iter reveal (selection ()))
          ; action "moveUp:" (fun _ _ -> move "up")
@@ -485,7 +492,10 @@ let controller_class =
          ; action "trashSelected:" (fun _ _ -> trash ())
          ; action "copyLinks:" (fun _ _ -> copy_links ())
          ; action "clicked:" (fun _ _ -> clicked ())
-         ; action "doubleClicked:" (fun _ _ -> Option.iter reveal (view (get_int !table "clickedRow")))
+         ; action "doubleClicked:" (fun _ _ ->
+             Option.iter
+               (fun (v : Ipc.view) -> if v.state = Choosing then resume [ v ] else reveal v)
+               (view (get_int !table "clickedRow")))
          ; action "showPreferences:" (fun self _ -> show_prefs self)
          ; action "savePreferences:" (fun _ _ -> save_prefs ())
          ; action "closePreferences:" (fun _ _ -> Option.iter (fun p -> call1 p.p_window "orderOut:" nil) !prefs)
@@ -588,7 +598,7 @@ let build_menu target =
       ; holder "Transfers"
           [ t "Pause" "pauseSelected:" "."; t "Resume" "resumeSelected:" "/"; pause_all; resume_all
           ; separator (); with_option "Move Up" "moveUp:" "\xef\x9c\x80"; with_option "Move Down" "moveDown:" "\xef\x9c\x81"
-          ; separator (); t "Info" "toggleInfo:" "i"; t "Show in Finder" "revealSelected:" "r"; t "Copy Link" "copyLinks:" ""
+          ; separator (); t "Info" "toggleInfo:" "i"; t "Files\xe2\x80\xa6" "showFiles:" "I"; t "Show in Finder" "revealSelected:" "r"; t "Copy Link" "copyLinks:" ""
           ; t "Check Again" "checkSelected:" ""
           ; separator (); backspace "Remove from List" "removeSelected:" 0x100000
           ; backspace "Move to Trash" "trashSelected:" 0x180000 ]
@@ -628,7 +638,7 @@ let build_window target =
   let _, context =
     submenu ""
       [ menu_item ~target "Pause" "pauseSelected:" ""; menu_item ~target "Resume" "resumeSelected:" ""
-      ; menu_item ~target "Show in Finder" "revealSelected:" ""; menu_item ~target "Copy Link" "copyLinks:" ""
+      ; menu_item ~target "Files\xe2\x80\xa6" "showFiles:" ""; menu_item ~target "Show in Finder" "revealSelected:" ""; menu_item ~target "Copy Link" "copyLinks:" ""
       ; menu_item ~target "Check Again" "checkSelected:" ""
       ; separator (); menu_item ~target "Remove from List" "removeSelected:" ""
       ; menu_item ~target "Move to Trash" "trashSelected:" "" ]

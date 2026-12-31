@@ -123,12 +123,6 @@ let source_class =
          ])
 ;;
 
-let with_frame name r =
-  Objc.(
-    msg_send ~self:(alloc (cls name)) ~cmd:(selector "initWithFrame:") ~typ:(CoreGraphics.CGRect.t @-> returning id))
-    r
-;;
-
 let make_table source columns r =
   let scroll = with_frame "NSScrollView" r in
   flag scroll "setHasVerticalScroller:" true;

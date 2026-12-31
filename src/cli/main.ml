@@ -61,7 +61,9 @@ let service dir =
            ; "free", Int (Sys_.free_space !Ctx.settings.dir) ])
   in
   let tell_settings () = send (Dict [ "ev", Str "settings"; "s", Ipc.settings_to_b !Ctx.settings ]) in
-  let problem s = send (Dict [ "ev", Str "error"; "msg", Str s ]) in
+  let problem ?title s =
+    send (Dict ([ "ev", B.Str "error"; "msg", Str s ] @ match title with Some t -> [ "title", B.Str t ] | None -> []))
+  in
   let command v =
     let entry f = Option.iter f (Option.bind (B.str "id" v) Engine.find) in
     (match B.str_or "" "cmd" v with
@@ -76,7 +78,7 @@ let service dir =
          | Engine.T t, Some dir when t.hold && t.root = "" ->
            (match Engine.ensure_dir dir with
             | Ok () -> Engine.set_dir t dir; Engine.resume e
-            | Error msg -> problem msg)
+            | Error msg -> problem ~title:"The transfer could not be started" msg)
          | _ -> Engine.resume e)
      | "files" ->
        entry (fun e ->
@@ -85,7 +87,7 @@ let service dir =
            let from = B.int_or 0 "from" v in
            let n, l = Torrent.files t from in
            send (Dict [ "ev", Str "files"; "id", Str (Engine.id e); "from", B.of_int from; "n", B.of_int n; "files", List l
-                      ; "dir", Str t.dir ])
+                      ; "dir", Str t.dir; "name", Str t.title ])
          | W _ -> ())
      | "fstat" ->
        entry (fun e ->
@@ -96,7 +98,9 @@ let service dir =
        entry (fun e ->
          match e.item with
          | T t ->
-           (match Engine.set_prio e t (Torrent.ranges (B.list "set" v)) with Ok () -> () | Error msg -> problem msg);
+           (match Engine.set_prio e t (Torrent.ranges (B.list "set" v)) with
+            | Ok () -> ()
+            | Error msg -> problem ~title:"The files could not be chosen" msg);
            send (Dict (("ev", B.Str "fstat") :: ("id", Str (Engine.id e)) :: Torrent.file_state t (-1)))
          | W _ -> ())
      | "move" ->
@@ -364,7 +368,7 @@ let () =
     | l -> pick := l
     | exception Metainfo.Invalid e -> raise (Arg.Bad e)
   in
-  let s = ref { Ipc.defaults with dir = "."; ratio = 0; active = 0 } in
+  let s = ref { Ipc.defaults with dir = "."; ratio = 0; active = 0; ask = false } in
   let spec =
     Arg.align
       [ "-d", Arg.Set_string dir, "DIR  download into DIR (default: the current folder)"

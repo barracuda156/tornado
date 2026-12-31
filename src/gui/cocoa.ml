@@ -251,3 +251,36 @@ let submenu title items =
   holder |> NSMenuItem.setSubmenu m;
   holder, m
 ;;
+
+let with_frame name r =
+  Objc.(
+    msg_send ~self:(alloc (cls name)) ~cmd:(selector "initWithFrame:") ~typ:(CoreGraphics.CGRect.t @-> returning id))
+    r
+;;
+
+let button target title action x y w =
+  let b = alloc NSButton.self |> NSButton.initWithFrame (rect x y w 28.) in
+  call1 b "setTitle:" (str title);
+  int_ b "setBezelStyle:" 1;
+  b |> NSControl.setTarget target;
+  b |> NSControl.setAction (selector action);
+  b
+;;
+
+let check title x y w =
+  let b = with_frame "NSButton" (rect x y w 18.) in
+  int_ b "setButtonType:" 3;
+  call1 b "setTitle:" (str title);
+  b
+;;
+
+let make_window title w h mask =
+  let win =
+    alloc NSWindow.self
+    |> NSWindow.initWithContentRect (rect 0. 0. w h) ~styleMask:mask ~backing:_NSBackingStoreBuffered
+         ~defer:false
+  in
+  call1 win "setTitle:" (str title);
+  flag win "setReleasedWhenClosed:" false;
+  win
+;;

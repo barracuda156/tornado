@@ -1,6 +1,7 @@
 (* The app, driven by $DRIVE: steps separated by ';', one every 0.5 s.
    sel N | all | none | do SELECTOR | hit N toggle/reveal | button N (in a modal panel)
    type TEXT (into the first responder of the modal panel) | field N TEXT (preferences)
+   files (what the windows show) | check ROW 0/1 | level ROW 0-3 | press TITLE (in the first Files window)
    tab N (of the Info window) | info (what it shows)
    wait SECONDS | state | time (longest gap between ticks) | key (modal's name) | log TEXT | quit *)
 open Tornado_gui
@@ -134,6 +135,23 @@ let step s =
               (String.concat " | " (List.map (fun c -> Inspector.cell (to_string (get c "identifier")) r) (list_of (get t "tableColumns")))))
           (Inspector.rows_of k))
       !Inspector.tables
+  | "files" ->
+    List.iter
+      (fun (w : Files.t) ->
+        say "  %s, to %s: %s" (to_string (get w.win "title")) (if is_nil w.folder then "-" else string_of_control w.folder) (string_of_control w.status);
+        Array.iter (fun (f : Files.file) -> say "    [%d] %s, %s" (Files.level w f) f.path (to_string (Files.value w "part" f))) w.files)
+      !Files.windows
+  | "check" | "level" ->
+    (match !Files.windows, List.map int_of_string (String.split_on_char ' ' rest) with
+     | w :: _, [ row; v ] -> Files.changed w (if word = "check" then "on" else word) row v
+     | _ -> say "no window")
+  | "press" ->
+    (match !Files.windows with
+     | w :: _ ->
+       let b = List.filter (fun b -> to_string (get b "title") = rest) (views_of "NSButton" (get w.win "contentView")) in
+       say "press %s: %d" rest (List.length b);
+       List.iter (fun b -> call1 b "performClick:" nil) b
+     | [] -> say "no window")
   | "enabled" ->
     List.iter
       (fun i -> say "  %s %b" (to_string (get i "label")) (get_int i "isEnabled" land 255 <> 0))

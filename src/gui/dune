@@ -1,6 +1,6 @@
 (library
  (name tornado_gui)
- (modules cocoa link row inspector app)
+ (modules cocoa link row inspector files app)
  (optional)
  (libraries unix tornado_proto camlkit-gui.AppKit))
 

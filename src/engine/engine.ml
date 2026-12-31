@@ -356,7 +356,7 @@ let on_web_done (w : Web.t) =
     let small = match Unix.stat path with s -> s.st_size < 10_000_000 | exception _ -> false in
     (match if is_torrent w && small then Some (Metainfo.of_torrent (read_file path)) else None with
      | Some m ->
-       (match add_meta m w.dir with
+       (match add_meta ~ask:!Ctx.settings.ask m w.dir with
         | Ok _ -> remove e ~files:true
         | Error err -> !emit (Problem err))
      | None | (exception (Metainfo.Invalid _ | Sys_error _ | End_of_file)) -> !emit (Finished (view e)))
