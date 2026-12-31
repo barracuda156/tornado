@@ -80,38 +80,6 @@ let on_list v =
     validate_toolbar ())
 ;;
 
-let on_event v =
-  match B.str_or "" "ev" v with
-  | "list" -> restarts := 0; on_list v
-  | "settings" ->
-    let d = { Ipc.dir = ""; down_limit = 0; up_limit = 0; port = 51413; ratio = 200 } in
-    settings := Option.map (Ipc.settings_of_b d) (B.get "s" v)
-  | "error" -> ignore (alert "The transfer could not be added" (B.str_or "" "msg" v) [ "OK" ])
-  | "done" ->
-    if not (get_int (app ()) "isActive" land 255 <> 0)
-    then (
-      incr finished;
-      badge ();
-      int_ (app ()) "requestUserAttention:" 10)
-  | _ -> ()
-;;
-
-let poll () =
-  let events = ref [] in
-  let alive = Link.poll (fun v -> events := v :: !events) in
-  List.iter on_event (List.rev !events);
-  if (not alive) && not !quitting
-  then (
-    incr restarts;
-    if !restarts <= 3 then Link.start ()
-    else
-      ignore
-        (alert ~style:2 "The download engine has stopped"
-           "Tornado could not start its engine again. Quit and reopen Tornado; interrupted transfers \
-            will continue where they were."
-           [ "OK" ]))
-;;
-
 (* ---- commands ---- *)
 
 let command_on views c = List.iter (fun (v : Ipc.view) -> Link.command c [ "id", B.Str v.id ]) views
@@ -165,28 +133,37 @@ let reveal (v : Ipc.view) =
        (str path) (str ""))
 ;;
 
-let remove ~files =
+let what = function
+  | [ (v : Ipc.view) ] -> Printf.sprintf "\xe2\x80\x9c%s\xe2\x80\x9d" v.name
+  | l -> Printf.sprintf "%d transfers" (List.length l)
+;;
+
+let remove () =
   match selection () with
   | [] -> ()
   | l ->
-    let what = match l with [ v ] -> Printf.sprintf "\xe2\x80\x9c%s\xe2\x80\x9d" v.name | l -> Printf.sprintf "%d transfers" (List.length l) in
     let unfinished = List.exists (fun (v : Ipc.view) -> v.state <> Finished && v.state <> Seeding) l in
-    let sure =
-      if files
-      then
-        alert ~style:2 (Printf.sprintf "Delete %s and the downloaded files?" what)
-          "The files are deleted at once, not moved to the Trash." [ "Delete"; "Cancel" ] = 0
-      else
-        (not unfinished)
-        || alert (Printf.sprintf "Remove %s from the list?" what)
-             "The transfer is not complete. An unfinished web download is deleted; the files of a torrent stay."
-             [ "Remove"; "Cancel" ] = 0
-    in
-    if sure
-    then
-      List.iter
-        (fun (v : Ipc.view) -> Link.command "remove" [ "id", B.Str v.id; "files", B.of_bool files ])
-        l
+    if (not unfinished)
+       || alert (Printf.sprintf "Remove %s from the list?" (what l))
+            "The transfer is not complete. The files stay on the disk." [ "Remove"; "Cancel" ] = 0
+    then List.iter (fun (v : Ipc.view) -> Link.command "remove" [ "id", B.Str v.id ]) l
+;;
+
+let trash () =
+  match selection () with
+  | [] -> ()
+  | l ->
+    if alert (Printf.sprintf "Move %s to the Trash?" (what l))
+         "The downloaded files are moved to the Trash and the transfer leaves the list."
+         [ "Move to Trash"; "Cancel" ] = 0
+    then command_on l "trash"
+;;
+
+let no_trash v =
+  if alert ~style:2
+       (Printf.sprintf "\xe2\x80\x9c%s\xe2\x80\x9d could not be moved to the Trash." (B.str_or "" "name" v))
+       "Delete it immediately? This cannot be undone." [ "Delete"; "Cancel" ] = 0
+  then Link.command "remove" [ "id", B.Str (B.str_or "" "id" v); "files", B.of_bool true ]
 ;;
 
 let toggle (v : Ipc.view) = command_on [ v ] (if Row.can_pause v then "pause" else "resume")
@@ -212,6 +189,41 @@ let clicked () =
      | `Toggle -> toggle v
      | `Reveal -> reveal v
      | `Row -> ())
+;;
+
+(* ---- what the engine says, continued ---- *)
+
+let on_event v =
+  match B.str_or "" "ev" v with
+  | "list" -> restarts := 0; on_list v
+  | "settings" ->
+    let d = { Ipc.dir = ""; down_limit = 0; up_limit = 0; port = 51413; ratio = 200 } in
+    settings := Option.map (Ipc.settings_of_b d) (B.get "s" v)
+  | "error" -> ignore (alert "The transfer could not be added" (B.str_or "" "msg" v) [ "OK" ])
+  | "done" ->
+    if not (get_int (app ()) "isActive" land 255 <> 0)
+    then (
+      incr finished;
+      badge ();
+      int_ (app ()) "requestUserAttention:" 10)
+  | "notrash" -> no_trash v
+  | _ -> ()
+;;
+
+let poll () =
+  let events = ref [] in
+  let alive = Link.poll (fun v -> events := v :: !events) in
+  List.iter on_event (List.rev !events);
+  if (not alive) && not !quitting
+  then (
+    incr restarts;
+    if !restarts <= 3 then Link.start ()
+    else
+      ignore
+        (alert ~style:2 "The download engine has stopped"
+           "Tornado could not start its engine again. Quit and reopen Tornado; interrupted transfers \
+            will continue where they were."
+           [ "OK" ]))
 ;;
 
 (* ---- preferences ---- *)
@@ -346,7 +358,7 @@ let enabled item =
     | "resumeSelected:" -> any Row.can_resume (selection ())
     | "pauseAll:" -> any Row.can_pause (Array.to_list !views)
     | "resumeAll:" -> any Row.can_resume (Array.to_list !views)
-    | "removeSelected:" | "deleteSelected:" | "revealSelected:" -> selection () <> []
+    | "removeSelected:" | "trashSelected:" | "revealSelected:" -> selection () <> []
     | "checkSelected:" -> any (fun (v : Ipc.view) -> not v.web) (selection ())
     | "paste:" -> links (pasteboard_text (general ())) <> []
     | _ -> true)
@@ -363,13 +375,21 @@ let tool_items =
   ; "address", ("Address", "Download a web address or a magnet link", "openAddress:", lazy (named_image "NSNetwork"))
   ; "remove", ("Remove", "Remove from the list", "removeSelected:", icon (fun () ->
       polygon (Lazy.force warm) [ 7., 10.; 10., 7.; 16., 13.; 22., 7.; 25., 10.; 19., 16.; 25., 22.; 22., 25.; 16., 19.; 10., 25.; 7., 22.; 13., 16. ]))
+  ; "trash", ("Trash", "Move the files to the Trash", "trashSelected:", lazy (
+      let img = named_image "NSTrashFull" in
+      if not (is_nil img) then img
+      else
+        new_image 32. 32. (fun () ->
+          box dark 9. 6. 14. 15.;
+          box dark 7. 22. 18. 3.;
+          box dark 13. 25. 6. 2.)))
   ; "pause", ("Pause", "Pause the selected transfers", "pauseSelected:", icon (fun () -> box dark 9. 7. 5. 18.; box dark 18. 7. 5. 18.))
   ; "resume", ("Resume", "Resume the selected transfers", "resumeSelected:", icon (fun () -> polygon (Lazy.force good) [ 10., 6.; 25., 16.; 10., 26. ]))
   ]
 ;;
 
 let tool_order =
-  [ "open"; "address"; "remove"; "NSToolbarSeparatorItem"; "pause"; "resume"; "NSToolbarFlexibleSpaceItem" ]
+  [ "open"; "address"; "remove"; "trash"; "NSToolbarSeparatorItem"; "pause"; "resume"; "NSToolbarFlexibleSpaceItem" ]
 ;;
 
 let tool_item name =
@@ -426,8 +446,8 @@ let controller_class =
          ; action "resumeAll:" (fun _ _ -> command_on (List.filter Row.can_resume (Array.to_list !views)) "resume")
          ; action "checkSelected:" (fun _ _ -> command_on (selection ()) "check")
          ; action "revealSelected:" (fun _ _ -> List.iter reveal (selection ()))
-         ; action "removeSelected:" (fun _ _ -> remove ~files:false)
-         ; action "deleteSelected:" (fun _ _ -> remove ~files:true)
+         ; action "removeSelected:" (fun _ _ -> remove ())
+         ; action "trashSelected:" (fun _ _ -> trash ())
          ; action "clicked:" (fun _ _ -> clicked ())
          ; action "doubleClicked:" (fun _ _ -> Option.iter reveal (view (get_int !table "clickedRow")))
          ; action "showPreferences:" (fun self _ -> show_prefs self)
@@ -525,7 +545,7 @@ let build_menu target =
           [ t "Pause" "pauseSelected:" "."; t "Resume" "resumeSelected:" "/"; pause_all; resume_all
           ; separator (); t "Show in Finder" "revealSelected:" "r"; t "Check Again" "checkSelected:" ""
           ; separator (); backspace "Remove from List" "removeSelected:" 0x100000
-          ; backspace "Delete Files\xe2\x80\xa6" "deleteSelected:" 0x180000 ]
+          ; backspace "Move to Trash" "trashSelected:" 0x180000 ]
       ; win ]
   in
   call1 (app ()) "setMainMenu:" bar;
@@ -563,7 +583,8 @@ let build_window target =
     submenu ""
       [ menu_item ~target "Pause" "pauseSelected:" ""; menu_item ~target "Resume" "resumeSelected:" ""
       ; menu_item ~target "Show in Finder" "revealSelected:" ""; menu_item ~target "Check Again" "checkSelected:" ""
-      ; separator (); menu_item ~target "Remove from List" "removeSelected:" "" ]
+      ; separator (); menu_item ~target "Remove from List" "removeSelected:" ""
+      ; menu_item ~target "Move to Trash" "trashSelected:" "" ]
   in
   call1 tv "setMenu:" context;
   call1 scroll "setDocumentView:" tv;

@@ -118,6 +118,15 @@ let storage () =
   check "no padding file" (not (Sys.file_exists (Storage.path st 3)));
   check "empty file" (Sys.file_exists (Storage.path st 1));
   check "missing data" (Storage.read (Storage.create i dir "other") 0L back 0 10 = 2);
+  let top = Filename.concat dir "t" in
+  let touch p = close_out (open_out p) in
+  check "only the torrent's files" (Storage.only_ours st top);
+  touch (top ^ "/.DS_Store");
+  check "a .DS_Store does not count" (Storage.only_ours st top);
+  touch (top ^ "/d/x");
+  check "a foreign file counts" (not (Storage.only_ours st top));
+  Unix.unlink (top ^ "/d/x");
+  check "a foreign folder counts" (Storage.only_ours st top);
   Storage.delete st;
   check "nothing left" (Sys.readdir dir = [||]);
   Unix.rmdir dir

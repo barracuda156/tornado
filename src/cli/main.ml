@@ -75,6 +75,12 @@ let service dir =
      | "resume" -> entry Engine.resume
      | "check" -> entry (fun e -> match e.item with Engine.T t -> Torrent.recheck t | W _ -> ())
      | "remove" -> entry (Engine.remove ~files:(B.bool "files" v))
+     | "trash" ->
+       entry (fun e ->
+         let (v : Ipc.view) = Engine.view e in
+         match Engine.trash e with
+         | Ok () -> ()
+         | Error msg -> send (Dict [ "ev", Str "notrash"; "id", Str v.id; "name", Str v.name; "msg", Str msg ]))
      | "set" ->
        Ctx.settings := Ipc.settings_of_b !Ctx.settings (Option.value (B.get "s" v) ~default:(B.Dict []));
        Ctx.apply ();

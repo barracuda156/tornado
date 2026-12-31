@@ -15,4 +15,4 @@
    (with-stdout-to curl-cflags.sexp (system "echo \"($(curl-config --cflags))\""))
    (with-stdout-to curl-libs.sexp
     (system
-     "echo \"($(curl-config --libs) -framework CoreFoundation -framework IOKit)\"")))))
+     "echo \"($(curl-config --libs) -framework CoreFoundation -framework CoreServices -framework IOKit)\"")))))

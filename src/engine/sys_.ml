@@ -1,6 +1,7 @@
 external now : unit -> float = "tn_now"
 external boot_time : unit -> int64 = "tn_boot_time"
 external free_space : string -> int64 = "tn_free_space"
+external trash_stub : string -> int = "tn_trash"
 external raise_fd_limit : int -> unit = "tn_raise_fd_limit" [@@noalloc]
 external keep_awake : bool -> unit = "tn_keep_awake" [@@noalloc]
 external pwrite : Unix.file_descr -> Bytes.t -> int -> int -> int64 -> int = "tn_pwrite" [@@noalloc]
@@ -133,4 +134,10 @@ let read_file path =
   let ic = open_in_bin path in
   Fun.protect ~finally:(fun () -> close_in ic) (fun () ->
     really_input_string ic (in_channel_length ic))
+;;
+
+(* 0, or the OSStatus of the failure *)
+let trash path =
+  let path = if Filename.is_relative path then Filename.concat (Sys.getcwd ()) path else path in
+  trash_stub path
 ;;

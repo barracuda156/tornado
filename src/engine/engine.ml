@@ -124,8 +124,29 @@ let remove e ~files =
    | T t ->
      T.pause t;
      if files then Option.iter Storage.delete t.st
-   | W w -> if files || w.phase <> Web.Done then Web.delete w else Web.pause w);
+   | W w -> if files then Web.delete w else Web.pause w);
   forget e
+;;
+
+(* the files go to the Trash and the transfer leaves the list; if they cannot, it stays, paused *)
+let trash e =
+  pause e;
+  let moved p = if Storage.exists p then Sys_.trash p else 0 in
+  let status =
+    match e.item with
+    | W w ->
+      let f = if w.phase = Web.Done then w.name else w.tmp in
+      if f = "" then 0 else moved (Filename.concat w.dir f)
+    | T t ->
+      let st =
+        match t.st, t.info with
+        | Some st, _ -> Some st
+        | None, Some i when t.root <> "" -> Some (Storage.create i t.dir t.root)
+        | _ -> None
+      in
+      (match Option.map Storage.trash st with Some (Error n) -> n | _ -> 0)
+  in
+  if status = 0 then (forget e; Ok ()) else Error (Printf.sprintf "Trash error %d" status)
 ;;
 
 let ensure_dir dir =

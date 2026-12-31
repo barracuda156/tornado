@@ -176,21 +176,59 @@ let sync t k =
   Net.Jobs.sync (Array.of_list !l) k
 ;;
 
-let delete t =
+(* [f path] for each file of the torrent, then the folders it leaves empty, deepest first *)
+let each_file t f =
   close t;
   let dirs = Hashtbl.create 8 in
   let top = Filename.concat t.dir t.root in
-  real t (fun i f ->
+  real t (fun i file ->
     let p = path t i in
-    (try Unix.unlink p with Unix.Unix_error _ -> ());
-    if f.path <> ""
+    f p;
+    if file.path <> ""
     then (
       let rec up d = if String.length d >= String.length top then (Hashtbl.replace dirs d (); up (Filename.dirname d)) in
       up (Filename.dirname p)));
-  (* deepest first; a folder that still holds something else stays *)
   Hashtbl.fold (fun d () l -> d :: l) dirs []
   |> List.sort (fun a b -> compare (String.length b) (String.length a))
   |> List.iter (fun d ->
        (try Unix.unlink (d ^ "/.DS_Store") with Unix.Unix_error _ -> ());
        try Unix.rmdir d with Unix.Unix_error _ -> ())
+;;
+
+let delete t = each_file t (fun p -> try Unix.unlink p with Unix.Unix_error _ -> ())
+
+let exists p = match Unix.lstat p with _ -> true | exception Unix.Unix_error _ -> false
+
+(* the folder holds the torrent's files, folders and .DS_Store, nothing else *)
+let only_ours t top =
+  let ours = Hashtbl.create 16 in
+  real t (fun i _ -> Hashtbl.replace ours (path t i) ());
+  let rec ok d =
+    match Sys.readdir d with
+    | exception Sys_error _ -> false
+    | l ->
+      Array.for_all
+        (fun n ->
+          let p = Filename.concat d n in
+          match Unix.lstat p with
+          | { st_kind = S_DIR; _ } -> ok p
+          | { st_kind = S_REG; _ } -> Hashtbl.mem ours p || n = ".DS_Store"
+          | _ -> false
+          | exception Unix.Unix_error _ -> false)
+        l
+  in
+  ok top
+;;
+
+(* Ok, or the status of the first file that could not be moved; missing files are no error *)
+let trash t =
+  close t;
+  let top = Filename.concat t.dir t.root in
+  let move p = if exists p then (match Sys_.trash p with 0 -> Ok () | n -> Error n) else Ok () in
+  if t.info.files.(0).path <> "" && only_ours t top
+  then move top
+  else (
+    let r = ref (Ok ()) in
+    each_file t (fun p -> if !r = Ok () then r := move p);
+    !r)
 ;;

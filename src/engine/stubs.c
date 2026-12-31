@@ -28,6 +28,7 @@
 
 #include <CommonCrypto/CommonDigest.h>
 #include <CoreFoundation/CoreFoundation.h>
+#include <CoreServices/CoreServices.h>
 #include <IOKit/pwr_mgt/IOPMLib.h>
 #include <curl/curl.h>
 #include <mach/mach_time.h>
@@ -50,6 +51,22 @@ value tn_boot_time(value unit)
   sysctl(mib, 2, &tv, &len, NULL, 0);
   return caml_copy_int64(tv.tv_sec);
 }
+
+/* 0, or the OSStatus of the failure */
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+value tn_trash(value path)
+{
+  char *p = strdup(String_val(path));
+  OSStatus r;
+  if (!p) return Val_int(-1);
+  caml_enter_blocking_section();
+  r = FSPathMoveObjectToTrashSync(p, NULL, kFSFileOperationDefaultOptions);
+  caml_leave_blocking_section();
+  free(p);
+  return Val_int((int)r);
+}
+#pragma GCC diagnostic pop
 
 value tn_free_space(value path)
 {
