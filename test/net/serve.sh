@@ -12,7 +12,7 @@ $PY mktorrent.py many.torrent 256 $H seed/many > /dev/null
 $PY mktorrent.py multi.torrent 64 $H seed/multi > /dev/null
 M=$($PY mktorrent.py mid.torrent 512 $H seed/mid.bin)
 rm -rf homes2 home get aget; mkdir homes2 home get aget
-seed() { HOME=$W/homes2 $T -s --listen 127.0.0.1 --no-dht -v -p 17102 -d seed "$@" > seed2.log 2>&1 & S=$!; }
+seed() { HOME=$W/homes2 $T -s --crypt allowed --listen 127.0.0.1 --no-dht -v -p 17102 -d seed "$@" > seed2.log 2>&1 & S=$!; }
 trap 'kill $P $S 2>/dev/null; hdiutil detach /Volumes/TornadoTest -force > /dev/null 2>&1' EXIT
 # aria2 opens connections encrypted, which takes it minutes on a slow machine: let us open them
 fetch() { # HASH TORRENT SOURCE: aria2 knows no tracker, we announce it
@@ -39,7 +39,7 @@ f=open('/Volumes/TornadoTest/filler','wb')
 try:
   while 1: f.write(bytes(65536)); f.flush()
 except OSError: pass" ) &
-kill $S; HOME=$W/homes2 $T -s --listen 127.0.0.1 --no-dht -p 17102 --up 1500 -d seed small.torrent > seed2.log 2>&1 & S=$!
+kill $S; HOME=$W/homes2 $T -s --crypt allowed --listen 127.0.0.1 --no-dht -p 17102 --up 1500 -d seed small.torrent > seed2.log 2>&1 & S=$!
 sleep 1; $T --listen 127.0.0.1 --no-dht -p 17202 -d /Volumes/TornadoTest small.torrent; echo "filled up meanwhile: exit $?"
 rm /Volumes/TornadoTest/filler; $T --listen 127.0.0.1 --no-dht -p 17202 -d /Volumes/TornadoTest small.torrent | tail -1; cmp seed/small.bin /Volumes/TornadoTest/small.bin && echo "ok   went on when there was room"
 hdiutil detach -quiet /Volumes/TornadoTest; $T --listen 127.0.0.1 --no-dht -p 17202 -d /Volumes/TornadoTest small.torrent; echo "volume away: exit $?"; ls -d /Volumes/TornadoTest 2>&1

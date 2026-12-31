@@ -40,9 +40,11 @@ type settings =
   ; ratio : int         (* percent; stop seeding there. 0: do not seed, -1: no limit *)
   ; active : int        (* downloads at the same time, 0: no limit *)
   ; ask : bool          (* for the files and the folder of a new torrent *)
+  ; crypt : int         (* connections to peers. 0: plain only, 1: encrypted when they want it,
+                           2: encrypted when they can, 3: encrypted only *)
   }
 
-let defaults = { dir = ""; down_limit = 0; up_limit = 0; port = 51413; ratio = 200; active = 5; ask = true }
+let defaults = { dir = ""; down_limit = 0; up_limit = 0; port = 51413; ratio = 200; active = 5; ask = true; crypt = 2 }
 
 let states =
   [ Checking, "check"; Metadata, "meta"; Connecting, "conn"; Downloading, "down"
@@ -74,7 +76,7 @@ let settings_to_b s =
   B.Dict
     [ "dir", Str s.dir; "down", B.of_int s.down_limit; "up", B.of_int s.up_limit
     ; "port", B.of_int s.port; "ratio", B.of_int s.ratio; "active", B.of_int s.active
-    ; "ask", B.of_bool s.ask ]
+    ; "ask", B.of_bool s.ask; "crypt", B.of_int s.crypt ]
 ;;
 
 let settings_of_b d b =
@@ -84,7 +86,8 @@ let settings_of_b d b =
   ; port = (let p = B.int_or d.port "port" b in if p > 0 && p < 65536 then p else d.port)
   ; ratio = B.int_or d.ratio "ratio" b
   ; active = max 0 (B.int_or d.active "active" b)
-  ; ask = B.int_or (Bool.to_int d.ask) "ask" b <> 0 }
+  ; ask = B.int_or (Bool.to_int d.ask) "ask" b <> 0
+  ; crypt = (let n = B.int_or d.crypt "crypt" b in if n >= 0 && n <= 3 then n else d.crypt) }
 ;;
 
 let frame v =

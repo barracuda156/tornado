@@ -16,7 +16,7 @@ let u8 b i = Char.code (Bytes.unsafe_get b i)
 let set_u8 b i n = Bytes.unsafe_set b i (Char.unsafe_chr n)
 let bits_for n = Bytes.make ((n + 7) / 8) '\000'
 
-type stage = Connecting | Shaking | Open | Closed
+type stage = Connecting | Crypto | Shaking | Open | Closed
 
 (* a piece being downloaded *)
 type active =
@@ -82,6 +82,30 @@ and peer =
   ; mutable strikes : int
   ; mutable depth : int
   ; mutable scanned : int    (* no new piece to ask for since this generation *)
+  ; mutable mse : mse option (* while the encryption is being agreed *)
+  ; mutable rin : Bytes.t    (* the cipher of what arrives; empty: plain *)
+  ; mutable rin_left : int   (* bytes it is good for, -1: all *)
+  ; mutable rout : Bytes.t   (* of what leaves *)
+  ; mutable sealed : int     (* bytes at the head of [outb] that are ready to leave *)
+  ; mutable shook : bool     (* our handshake is on its way *)
+  ; mutable enc : bool       (* the handshake was encrypted *)
+  }
+
+(* Message Stream Encryption. Steps of the side that dials: 0 send the key, 1 wait for theirs, 2 look for
+   the end of the padding, 3 their choice, 4 more padding. Of the other: 0 wait for the key, 1 look for
+   the end of the padding, 2 which torrent, 3 more padding. *)
+and mse =
+  { dials : bool
+  ; mutable step : int
+  ; mutable x : string       (* our secret number *)
+  ; mutable s : string       (* the shared one *)
+  ; mutable mark : string    (* follows the padding *)
+  ; mutable passed : int     (* padding so far *)
+  ; mutable offer : int      (* 1: plain, 2: RC4 *)
+  ; mutable pad : int
+  ; mutable ia : int         (* bytes of theirs that stay encrypted in any case *)
+  ; mutable cin : Bytes.t
+  ; mutable waits : bool     (* for its turn to compute *)
   }
 
 and early = { mutable e_bits : string; mutable e_all : bool; mutable e_have : int list }
@@ -94,6 +118,8 @@ and cand =
   ; mutable live : bool
   ; mutable never : bool     (* it is ourselves, or a liar *)
   ; mutable seed : bool
+  ; mutable crypt : int      (* how to dial: 0 as the settings say, 1 plain, 2 encrypted *)
+  ; mutable flipped : bool   (* the other way has been tried *)
   }
 
 and check =
@@ -116,6 +142,7 @@ and saved =
 
 and t =
   { hash : string
+  ; obf : string               (* the name of the torrent in encrypted handshakes *)
   ; mutable dir : string
   ; mutable title : string
   ; mutable info : M.info option
@@ -163,6 +190,7 @@ and t =
   }
 
 let find : (string -> t option) ref = ref (fun _ -> None)
+let find_obf : (string -> t option) ref = ref (fun _ -> None)
 
 (* is the name in use by another transfer in the same folder? *)
 let taken : (string -> string -> bool) ref = ref (fun _ _ -> false)
@@ -407,8 +435,21 @@ let close p why =
       (match p.tor with
        | Some t when p.nbits > 0 -> c.seed <- p.up_only || p.nbits = Array.length t.avail
        | _ -> ());
-      if was = Open && now () -. p.since > 30. then c.fails <- 0 else c.fails <- c.fails + 1;
-      c.due <- now () +. (10. *. (2. ** float_of_int (min 8 c.fails))))
+      (* hung up on: it may take the other kind of connection *)
+      let refused =
+        (not p.incoming) && why <> "stopped" && (was = Crypto || (was = Shaking && p.last_in = p.since))
+      in
+      let both = !Ctx.settings.crypt = 1 || !Ctx.settings.crypt = 2 in
+      if refused && both && not c.flipped
+      then (
+        c.flipped <- true;
+        c.crypt <- (if was = Crypto then 1 else 2);
+        c.due <- now () +. 1.)
+      else (
+        (* both failed: it may only be busy, with the first try even; go on with the kind tried last *)
+        if refused then c.flipped <- false;
+        if was = Open && now () -. p.since > 30. then c.fails <- 0 else c.fails <- c.fails + 1;
+        c.due <- now () +. (10. *. (2. ** float_of_int (min 8 c.fails)))))
 ;;
 
 let disconnect t = List.iter (fun p -> close p "stopped") t.peers
@@ -697,6 +738,9 @@ let got_have t p i =
 
 let ready t = t.phase = Running
 
+(* incoming connections that have not said which torrent they want *)
+let strays : peer list ref = ref []
+
 (* tell a peer what we have and use what it told us earlier *)
 let adopt t p ~first =
   let n = npieces t in
@@ -723,7 +767,8 @@ let add_peer t (ip, port) =
   | None when port > 0 && Hashtbl.length t.known < 3000
               && not (Hashtbl.mem t.banned ip) ->
     Hashtbl.replace t.known (ip, port)
-      { c_ip = ip; c_port = port; fails = 0; due = 0.; live = false; never = false; seed = false }
+      { c_ip = ip; c_port = port; fails = 0; due = 0.; live = false; never = false; seed = false; crypt = 0
+      ; flipped = false }
   | None -> ()
 ;;
 
@@ -848,13 +893,13 @@ let send_pex t p n =
   let compact l =
     String.concat "" (List.map (fun ((ip, port), _) -> Printf.sprintf "%s%c%c" ip (Char.chr (port lsr 8)) (Char.chr (port land 255))) l)
   in
-  (* 2: a seed, 16: we could dial it *)
+  (* 1: likes encryption, 2: a seed, 16: we could dial it *)
   let flags l =
     String.concat ""
       (List.map
          (fun (_, q) ->
            let seed = q.nbits = npieces t in
-           String.make 1 (Char.chr ((if seed then 2 else 0) lor if q.incoming then 0 else 16)))
+           String.make 1 (Char.chr ((if q.enc then 1 else 0) lor (if seed then 2 else 0) lor if q.incoming then 0 else 16)))
          l)
   in
   let gone = List.map (fun a -> a, ()) gone in
@@ -991,6 +1036,11 @@ let message t p b o n =
 
 let opened t p =
   p.stage <- Open;
+  (match p.cand with
+   | Some c when not p.incoming ->
+     c.crypt <- (if p.enc then 2 else 1);
+     c.flipped <- false
+   | _ -> ());
   if p.ext then say_hello t p;
   if ready t then adopt t p ~first:true
 ;;
@@ -1012,6 +1062,10 @@ let settle_duplicate t p =
     loser == q
 ;;
 
+let welcome t p =
+  (t.phase = Running || t.phase = Meta) && List.length t.peers < 80 && not (Hashtbl.mem t.banned p.ip)
+;;
+
 let on_handshake p =
   let b = p.inb in
   let s = Bytes.sub_string b.b b.pos 68 in
@@ -1030,12 +1084,13 @@ let on_handshake p =
       match p.tor with
       | Some t ->
         if t.hash <> hash then close p "wrong torrent"
-        else if settle_duplicate t p then opened t p
+        else if settle_duplicate t p
+        then (
+          if not p.shook then handshake p hash;
+          opened t p)
       | None ->
         (match !find hash with
-         | Some t when (t.phase = Running || t.phase = Meta)
-                       && List.length t.peers < 80
-                       && not (Hashtbl.mem t.banned p.ip) ->
+         | Some t when welcome t p ->
            if settle_duplicate t p
            then (
              p.tor <- Some t;
@@ -1045,9 +1100,170 @@ let on_handshake p =
          | _ -> close p "unknown torrent")))
 ;;
 
+(* ---- encryption ---- *)
+
+(* what is in [outb] now leaves as it is, encrypted if a cipher is set *)
+let seal p =
+  let b = p.outb in
+  if Bytes.length p.rout > 0 && b.len > p.sealed then Mse.rc4 p.rout b.b (b.pos + p.sealed) (b.len - p.sealed);
+  p.sealed <- b.len
+;;
+
+(* Each connection needs two modular powers, some milliseconds on an old machine. They are done one
+   after the other, in small portions, so that no stranger can keep us busy. *)
+let powers = Limit.create ()
+let () = powers.per_s <- 40
+let waiting : peer Queue.t = Queue.create ()
+
+let new_mse dials =
+  { dials; step = 0; x = ""; s = ""; mark = ""; passed = 0; offer = 0; pad = 0; ia = 0; cin = Bytes.empty; waits = false }
+;;
+
+let compute p m =
+  if not m.waits
+  then
+    if p.incoming && Queue.length waiting >= 64 then close p "too many handshakes"
+    else (
+      m.waits <- true;
+      Queue.push p waiting)
+;;
+
+let plain_start = "\019BitTorrent protocol"
+let starts_plain (b : Buf.t) = Bytes.sub_string b.b b.pos 20 = plain_start
+let zeros8 = String.make 8 '\000'
+
+(* Skips the padding, whose length nobody tells, and what ends it. *)
+let pass_padding p m =
+  let b = p.inb in
+  let n = String.length m.mark in
+  let at = Mse.find b.b b.pos b.len m.mark in
+  let skip = if at < 0 then max 0 (b.len - n + 1) else at - b.pos in
+  m.passed <- m.passed + skip;
+  if m.passed > 512
+  then (
+    close p "bad encrypted handshake";
+    false)
+  else (
+    Buf.drop b (if at < 0 then skip else skip + n);
+    at >= 0)
+;;
+
+let taken_out p m n =
+  let b = p.inb in
+  let s = Bytes.sub b.b b.pos n in
+  Buf.drop b n;
+  Mse.rc4 m.cin s 0 n;
+  s
+;;
+
+let agreed p =
+  p.enc <- true;
+  p.mse <- None;
+  p.stage <- Shaking
+;;
+
+(* from here on all that arrives goes through the cipher *)
+let decrypt_all p m =
+  p.rin <- m.cin;
+  p.rin_left <- -1;
+  Mse.rc4 p.rin p.inb.b p.inb.pos p.inb.len
+;;
+
+let no_cipher_out p =
+  seal p;
+  p.rout <- Bytes.empty
+;;
+
+(* we were dialed: say what we chose *)
+let answer p m =
+  let b = p.inb in
+  let choice =
+    if m.offer land 2 <> 0 then 2 else if m.offer land 1 <> 0 && !Ctx.settings.crypt < 3 then 1 else 0
+  in
+  if choice = 0 then close p "no common encryption"
+  else (
+    seal p;
+    p.rout <- Mse.cipher m.s (Option.get p.tor).hash ~a:false;
+    Buf.str p.outb zeros8;
+    Buf.u32 p.outb choice;
+    Buf.str p.outb "\000\000";
+    if choice = 2 then decrypt_all p m
+    else (
+      no_cipher_out p;
+      let n = min b.len m.ia in
+      Mse.rc4 m.cin b.b b.pos n;
+      if n < m.ia
+      then (
+        p.rin <- m.cin;
+        p.rin_left <- m.ia - n));
+    agreed p)
+;;
+
+(* true: go on with what is there *)
+let crypto p m =
+  let b = p.inb in
+  let next () = m.step <- m.step + 1; true in
+  match m.dials, m.step with
+  | true, 0 -> false
+  | false, 0 ->
+    if b.len > 608 then close p "bad encrypted handshake" else if b.len >= 96 then compute p m;
+    false
+  | true, 1 ->
+    if b.len >= 20 && starts_plain b then close p "no encryption" else if b.len >= 96 then compute p m;
+    false
+  | _, (1 | 2) when m.mark <> "" ->
+    pass_padding p m
+    && (m.mark <- "";
+        next ())
+  | false, 2 when b.len >= 34 ->
+    let name = Mse.unmask m.s (Bytes.sub_string b.b b.pos 20) in
+    (match !find_obf name with
+     | Some t when welcome t p ->
+       Buf.drop b 20;
+       p.tor <- Some t;
+       t.peers <- p :: t.peers;
+       m.cin <- Mse.cipher m.s t.hash ~a:true;
+       let v = taken_out p m 14 in
+       m.offer <- u8 v 11;
+       m.pad <- (u8 v 12 * 256) + u8 v 13;
+       if Bytes.sub_string v 0 8 <> zeros8 || m.pad > 512
+       then (
+         close p "bad encrypted handshake";
+         false)
+       else next ()
+     | _ ->
+       close p "unknown torrent";
+       false)
+  | false, 3 when b.len >= m.pad + 2 ->
+    let v = taken_out p m (m.pad + 2) in
+    m.ia <- (u8 v m.pad * 256) + u8 v (m.pad + 1);
+    answer p m;
+    p.stage <> Closed
+  | true, 3 when b.len >= 6 ->
+    let v = taken_out p m 6 in
+    let choice = u8 v 3 land 3 in
+    m.pad <- (u8 v 4 * 256) + u8 v 5;
+    if (choice <> 1 && choice <> 2) || choice land m.offer = 0 || m.pad > 512
+    then (
+      close p "bad encrypted handshake";
+      false)
+    else (
+      m.offer <- choice;
+      next ())
+  | true, 4 when b.len >= m.pad ->
+    ignore (taken_out p m m.pad);
+    if m.offer = 2 then decrypt_all p m else no_cipher_out p;
+    agreed p;
+    true
+  | _ -> false
+;;
+
 let rec parse p =
   let b = p.inb in
   match p.stage with
+  | Crypto -> (match p.mse with Some m -> if crypto p m then parse p | None -> ())
+  | Shaking when p.tor = None && b.len >= 20 && not (starts_plain b) -> start_crypto p
+  | Shaking when p.tor = None && b.len >= 20 && !Ctx.settings.crypt = 3 -> close p "not encrypted"
   | Shaking when b.len >= 68 -> on_handshake p; parse p
   | Open when b.len >= 4 ->
     let n = u32 b.b b.pos in
@@ -1059,6 +1275,79 @@ let rec parse p =
       if p.stage = Open then (Buf.drop b (4 + n); parse p))
     else Buf.room b (4 + n - b.len)
   | _ -> ()
+
+and start_crypto p =
+  let same q = q != p && q.ip = p.ip && q.stage = Crypto in
+  if !Ctx.settings.crypt = 0 then close p "not BitTorrent"
+  else if List.length (List.filter same !strays) >= 2 then close p "too many handshakes"
+  else (
+    p.stage <- Crypto;
+    p.mse <- Some (new_mse false);
+    parse p)
+;;
+
+(* its turn to compute; the number of powers done *)
+let advance p m =
+  m.waits <- false;
+  let send_key () =
+    m.x <- Mse.random 20;
+    Buf.str p.outb (Mse.public m.x);
+    Buf.str p.outb (Mse.padding ())
+  in
+  let their_key () =
+    let y = Bytes.sub_string p.inb.b p.inb.pos 96 in
+    Buf.drop p.inb 96;
+    match Mse.secret y m.x with
+    | Some s -> m.s <- s; true
+    | None -> close p "bad key"; false
+  in
+  if m.dials && m.step = 0
+  then (
+    send_key ();
+    m.step <- 1;
+    1)
+  else if m.dials
+  then (
+    if their_key ()
+    then (
+      let hash = (Option.get p.tor).hash in
+      Buf.str p.outb (Mse.req1 m.s);
+      Buf.str p.outb (Mse.req23 m.s hash);
+      seal p;
+      p.rout <- Mse.cipher m.s hash ~a:true;
+      m.offer <- (if !Ctx.settings.crypt = 1 then 3 else 2);
+      Buf.str p.outb zeros8;
+      Buf.u32 p.outb m.offer;
+      Buf.str p.outb "\000\000\000\068";
+      handshake p hash;
+      p.shook <- true;
+      m.cin <- Mse.cipher m.s hash ~a:false;
+      m.mark <- Mse.crypt m.cin zeros8;
+      m.step <- 2;
+      parse p);
+    1)
+  else (
+    send_key ();
+    if their_key ()
+    then (
+      m.mark <- Mse.req1 m.s;
+      m.step <- 1;
+      parse p);
+    2)
+;;
+
+let pump_powers () =
+  Limit.refill powers;
+  let left = ref 6 in
+  while !left > 0 && Limit.ok powers && not (Queue.is_empty waiting) do
+    let p = Queue.pop waiting in
+    match p.mse with
+    | Some m when p.stage = Crypto ->
+      let n = advance p m in
+      Limit.take powers n;
+      left := !left - n
+    | _ -> ()
+  done
 ;;
 
 let on_read p =
@@ -1070,6 +1359,14 @@ let on_read p =
   | -1 -> ()
   | n when n <= 0 -> close p "disconnected"
   | n ->
+    if Bytes.length p.rin > 0
+    then (
+      let k = if p.rin_left < 0 then n else min n p.rin_left in
+      Mse.rc4 p.rin b.b (Buf.tail b) k;
+      if p.rin_left >= 0
+      then (
+        p.rin_left <- p.rin_left - k;
+        if p.rin_left = 0 then p.rin <- Bytes.empty));
     b.len <- b.len + n;
     Limit.take Ctx.down n;
     p.last_in <- now ();
@@ -1082,10 +1379,14 @@ let flush p =
   let b = p.outb in
   if b.len > 0
   then (
+    seal p;
     match send p.fd b.b b.pos b.len with
     | -1 -> ()
     | n when n <= 0 -> close p "disconnected"
-    | n -> Buf.drop b n; p.last_out <- now ())
+    | n ->
+      Buf.drop b n;
+      p.sealed <- p.sealed - n;
+      p.last_out <- now ())
 ;;
 
 let on_ready p e =
@@ -1095,8 +1396,12 @@ let on_ready p e =
      | Some _ -> close p "refused"
      | None when e land 2 <> 0 ->
        decr Ctx.half_open;
-       p.stage <- Shaking;
-       handshake p (Option.get p.tor).hash
+       (match p.mse with
+        | Some m -> p.stage <- Crypto; compute p m
+        | None ->
+          p.stage <- Shaking;
+          handshake p (Option.get p.tor).hash;
+          p.shook <- true)
      | None -> if e land 4 <> 0 then close p "refused")
    else if e land 5 <> 0 then on_read p);
   if p.stage <> Closed && p.stage <> Connecting
@@ -1112,10 +1417,7 @@ let want p =
     lor (if p.outb.len > 0 || ((not (Queue.is_empty p.asks)) && Limit.ok Ctx.up) then 2 else 0)
 ;;
 
-(* incoming connections that have not said which torrent they want *)
-let strays : peer list ref = ref []
-
-let make_peer fd ip port ~incoming tor cand =
+let make_peer ?(enc = false) fd ip port ~incoming tor cand =
   let n = now () in
   let p =
     { fd; ip; port; incoming; since = n; src = None; inb = Buf.create 2048; outb = Buf.create 512
@@ -1125,7 +1427,9 @@ let make_peer fd ip port ~incoming tor cand =
     ; interested = false; wants = false; bits = Bytes.empty; nbits = 0; useful = 0
     ; early = { e_bits = ""; e_all = false; e_have = [] }; reqs = []; nreqs = 0
     ; asks = Queue.create (); down = Rate.create (); up = Rate.create (); last_in = n
-    ; last_out = n; last_block = n; snubbed = false; strikes = 0; depth = 250; scanned = -1 }
+    ; last_out = n; last_block = n; snubbed = false; strikes = 0; depth = 250; scanned = -1
+    ; mse = (if enc then Some (new_mse true) else None); rin = Bytes.empty; rin_left = -1; rout = Bytes.empty
+    ; sealed = 0; shook = false; enc = false }
   in
   incr Ctx.conns;
   (try Unix.setsockopt fd TCP_NODELAY true with Unix.Unix_error _ -> ());
@@ -1138,8 +1442,9 @@ let tick_strays () =
   strays
   := List.filter
        (fun p ->
-         if p.stage = Shaking && now () -. p.since > 25. then close p "no handshake";
-         p.stage = Shaking)
+         let early = p.stage = Shaking || p.stage = Crypto in
+         if early && now () -. p.since > 25. then close p "no handshake";
+         p.stage = Shaking || p.stage = Crypto)
        !strays
 ;;
 
@@ -1154,7 +1459,13 @@ let connect t c =
      | () | (exception Unix.Unix_error ((EINPROGRESS | EINTR), _, _)) ->
        incr Ctx.half_open;
        c.live <- true;
-       t.peers <- make_peer fd c.c_ip c.c_port ~incoming:false (Some t) (Some c) :: t.peers
+       let enc =
+         match !Ctx.settings.crypt with
+         | 0 -> false
+         | 3 -> true
+         | n -> c.crypt = 2 || (c.crypt = 0 && n = 2)
+       in
+       t.peers <- make_peer ~enc fd c.c_ip c.c_port ~incoming:false (Some t) (Some c) :: t.peers
      | exception Unix.Unix_error _ ->
        Unix.close fd;
        c.fails <- c.fails + 1;
@@ -1474,7 +1785,7 @@ let export_step t deadline =
 
 let create ?(pick = []) ?(hold = false) ~hash ~dir ~title ~info ~tiers () =
   let t =
-  { hash; dir; title; info = None; st = None; root = ""; tiers = List.map Tracker.tier tiers
+  { hash; obf = Mse.obf hash; dir; title; info = None; st = None; root = ""; tiers = List.map Tracker.tier tiers
   ; phase = Stopped; paused = false; hold; saved = None; have = Bytes.empty; state = Bytes.empty
   ; avail = [||]; ndone = 0; nbytes = 0L; actives = []; untouched = 0; gen = 0; prio = Bytes.empty; want = Bytes.empty
   ; left = 0; fhave = [||]; wsize = 0L; whave = 0L; frev = 1; pending = pick; exports = []; parts = S.no_parts ()
@@ -1528,7 +1839,9 @@ let tick t dt =
         let idle = n -. p.last_in in
         match p.stage with
         | Connecting -> if n -. p.since > 12. then close p "no answer"
-        | Shaking -> if n -. p.since > 25. then close p "no handshake"
+        | Crypto when (match p.mse with Some m -> m.dials && m.step = 1 && not m.waits | None -> false) && n -. p.last_out > 10. ->
+          close p "no encryption"
+        | Shaking | Crypto -> if n -. p.since > 25. then close p "no handshake"
         | Open ->
           if idle > 200. then close p "silent"
           else (
@@ -1624,7 +1937,7 @@ let detail t =
           Some
             (B.Dict
                [ "ip", Str (Net.ip_string p.ip); "port", B.of_int p.port; "client", Str (client_name p)
-               ; "in", B.of_bool p.incoming; "down", B.of_int (Rate.get p.down); "up", B.of_int (Rate.get p.up)
+               ; "in", B.of_bool p.incoming; "enc", B.of_bool (Bytes.length p.rout > 0); "down", B.of_int (Rate.get p.down); "up", B.of_int (Rate.get p.up)
                ; "part", B.of_int (if n = 0 then 0 else p.nbits * 1000 / n) ]))
       t.peers
   in

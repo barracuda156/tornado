@@ -31,7 +31,7 @@ def announce(t, port):
     urllib.request.urlopen(HTTP + "?info_hash=" + "".join("%" + h[k:k + 2] for k in range(0, 40, 2)) + "&port=%d&left=1&event=started" % port).read()
 
 def cli(*a, timeout=120):
-    r = subprocess.run([T, "--listen", "127.0.0.1", "--no-dht", "-p", str(C_PORT), "-v", *a], env=env, capture_output=True, text=True, timeout=timeout)
+    r = subprocess.run([T, "--listen", "127.0.0.1", "--no-dht", "-p", str(C_PORT), "-v", "--crypt", "allowed", *a], env=env, capture_output=True, text=True, timeout=timeout)
     return r.returncode, r.stdout, r.stderr
 
 def state(l, k): return l[k]["state"] if len(l) > k else ""
@@ -81,7 +81,7 @@ try:
 
     # ---- the engine: ask first ----
     log = open(work + "/engine.log", "w")
-    os.makedirs(work + "/state"); open(work + "/state/settings", "wb").write(enc({"port": E_PORT}))
+    os.makedirs(work + "/state"); open(work + "/state/settings", "wb").write(enc({"port": E_PORT, "crypt": 1}))
     def engine(): return Engine(T, work + "/state", E_PORT, args=["-v"], stderr=log)
     def lines(): log.flush(); return open(work + "/engine.log").read()
     e = engine()

@@ -25,6 +25,7 @@ let cell id r =
   match id with
   | "p:ip" -> Printf.sprintf (if String.contains (s "ip") ':' then "[%s]:%d" else "%s:%d") (s "ip") (i "port")
   | "p:client" -> s "client"
+  | "p:enc" -> if i "enc" <> 0 then "yes" else ""
   | "p:part" -> Printf.sprintf "%d%%" (i "part" / 10)
   | "p:down" -> speed (i "down")
   | "p:up" -> speed (i "up")
@@ -200,8 +201,8 @@ let build () =
   add "General" (make_general inner);
   add "Peers"
     (make_table source
-       [ "p:ip", "Address", 135., false; "p:client", "Client", 120., false; "p:part", "Has", 40., true
-       ; "p:down", "Down", 62., true; "p:up", "Up", 62., true ]
+       [ "p:ip", "Address", 125., false; "p:client", "Client", 100., false; "p:enc", "Secret", 40., false
+       ; "p:part", "Has", 36., true; "p:down", "Down", 58., true; "p:up", "Up", 58., true ]
        inner);
   add "Trackers"
     (make_table source

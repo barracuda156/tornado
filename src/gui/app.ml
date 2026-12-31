@@ -281,13 +281,15 @@ type prefs =
   ; p_ratio : Objc.object_t
   ; p_active : Objc.object_t
   ; p_ask : Objc.object_t
+  ; p_crypt : Objc.object_t
   }
 
 let prefs : prefs option ref = ref None
 let ratios = [ "Do not seed", 0; "Until ratio 1", 100; "Until ratio 2", 200; "Until ratio 3", 300; "Forever", -1 ]
+let encryption = [ "Never"; "When a peer wants it"; "Whenever possible"; "Always; no other peers" ]
 
 let make_prefs target =
-  let rows = 7 in
+  let rows = 8 in
   let height = 66. +. (34. *. float_of_int rows) in
   let win = make_window "Preferences" 460. height 3 in
   let content = get win "contentView" in
@@ -299,7 +301,8 @@ let make_prefs target =
   row 3 "Upload limit:";
   row 4 "Seed torrents:";
   row 5 "Downloads at once:";
-  row 6 "Port for peers:";
+  row 6 "Encryption:";
+  row 7 "Port for peers:";
   let dir = add (field 170. (y 0) 190. 22.) in
   int_ (get dir "cell") "setLineBreakMode:" 5;
   ignore (add (button target "Choose\xe2\x80\xa6" "chooseFolder:" 362. (y 0 -. 4.) 92.));
@@ -308,24 +311,29 @@ let make_prefs target =
   ignore (add (label "KB/s  (0: no limit)" 246. (y 2 +. 3.) 180.));
   let up = add (field 170. (y 3) 70. 22.) in
   ignore (add (label "KB/s  (0: no limit)" 246. (y 3 +. 3.) 180.));
-  let ratio =
-    add
-      (Objc.(
-         msg_send ~self:(alloc (cls "NSPopUpButton")) ~cmd:(selector "initWithFrame:pullsDown:")
-           ~typ:(CoreGraphics.CGRect.t @-> bool @-> returning id))
-         (rect 168. (y 4 -. 2.) 160. 26.) false)
+  let popup i w titles =
+    let p =
+      add
+        (Objc.(
+           msg_send ~self:(alloc (cls "NSPopUpButton")) ~cmd:(selector "initWithFrame:pullsDown:")
+             ~typ:(CoreGraphics.CGRect.t @-> bool @-> returning id))
+           (rect 168. (y i -. 2.) w 26.) false)
+    in
+    List.iter (fun t -> call1 p "addItemWithTitle:" (str t)) titles;
+    p
   in
-  List.iter (fun (t, _) -> call1 ratio "addItemWithTitle:" (str t)) ratios;
+  let ratio = popup 4 160. (List.map fst ratios) in
+  let crypt = popup 6 240. encryption in
   let active = add (field 170. (y 5) 70. 22.) in
   ignore (add (label "(0: no limit)" 246. (y 5 +. 3.) 180.));
-  let port = add (field 170. (y 6) 70. 22.) in
-  ignore (add (label "used after a restart" 246. (y 6 +. 3.) 180.));
+  let port = add (field 170. (y 7) 70. 22.) in
+  ignore (add (label "used after a restart" 246. (y 7 +. 3.) 180.));
   let ok = add (button target "Save" "savePreferences:" 362. 12. 86.) in
   call1 ok "setKeyEquivalent:" (str "\r");
   let cancel = add (button target "Cancel" "closePreferences:" 274. 12. 86.) in
   call1 cancel "setKeyEquivalent:" (str "\027");
   call win "center";
-  { p_window = win; p_dir = dir; p_down = down; p_up = up; p_port = port; p_ratio = ratio; p_active = active; p_ask = ask }
+  { p_window = win; p_dir = dir; p_down = down; p_up = up; p_port = port; p_ratio = ratio; p_active = active; p_ask = ask; p_crypt = crypt }
 ;;
 
 let show_prefs target =
@@ -340,6 +348,7 @@ let show_prefs target =
     set p.p_port (string_of_int s.port);
     set p.p_active (string_of_int s.active);
     int_ p.p_ask "setState:" (Bool.to_int s.ask);
+    int_ p.p_crypt "selectItemAtIndex:" s.crypt;
     let rec index i = function [] -> 2 | (_, r) :: l -> if r = s.ratio then i else index (i + 1) l in
     int_ p.p_ratio "selectItemAtIndex:" (index 0 ratios);
     call1 p.p_window "makeKeyAndOrderFront:" nil
@@ -356,7 +365,8 @@ let save_prefs () =
       ; up_limit = num p.p_up s.up_limit
       ; port = num p.p_port s.port
       ; ratio = snd (List.nth ratios (max 0 (get_int p.p_ratio "indexOfSelectedItem")))
-      ; active = num p.p_active s.active; ask = get_int p.p_ask "state" = 1 }
+      ; active = num p.p_active s.active; ask = get_int p.p_ask "state" = 1
+      ; crypt = max 0 (get_int p.p_crypt "indexOfSelectedItem") }
     in
     if Sys.file_exists s.dir && Sys.is_directory s.dir
     then (

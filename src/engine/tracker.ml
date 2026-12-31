@@ -31,7 +31,7 @@ let numwant = function Stopped -> 0 | _ -> 100
 let http url st ev (k : reply -> unit) =
   let url =
     Printf.sprintf
-      "%s%cinfo_hash=%s&peer_id=%s&port=%d&uploaded=%Ld&downloaded=%Ld&left=%Ld&compact=1&numwant=%d&key=%08x%s"
+      "%s%cinfo_hash=%s&peer_id=%s&port=%d&uploaded=%Ld&downloaded=%Ld&left=%Ld&compact=1&numwant=%d&key=%08x%s%s"
       url
       (if String.contains url '?' then '&' else '?')
       (Net.encode st.hash) (Net.encode !Ctx.peer_id) !Ctx.port st.uploaded st.downloaded st.left
@@ -39,6 +39,7 @@ let http url st ev (k : reply -> unit) =
       (match ev with
        | Started -> "&event=started" | Completed -> "&event=completed"
        | Stopped -> "&event=stopped" | Regular -> "")
+      (match !Ctx.settings.crypt with 0 -> "" | 3 -> "&supportcrypto=1&requirecrypto=1" | _ -> "&supportcrypto=1")
   in
   let s =
     Curl.get url (fun i body ->

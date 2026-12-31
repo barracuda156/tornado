@@ -455,6 +455,9 @@ let init ~save_dir ~settings =
   T.find
   := (fun hash ->
        List.find_map (fun e -> match e.item with T t when t.hash = hash -> Some t | _ -> None) !entries);
+  T.find_obf
+  := (fun name ->
+       List.find_map (fun e -> match e.item with T t when t.obf = name -> Some t | _ -> None) !entries);
   T.taken
   := (fun dir name ->
        let low = String.lowercase_ascii in
@@ -536,11 +539,12 @@ let step () =
   if Ctx.up.per_s > 0 then Limit.refill Ctx.up;
   let ms =
     if check <> None || List.exists (fun e -> match e.item with T t -> t.exports <> [] && t.phase = T.Running | W _ -> false) !entries then 0
-    else if not (Limit.ok Ctx.down && Limit.ok Ctx.up) then 30
+    else if not (Limit.ok Ctx.down && Limit.ok Ctx.up && Queue.is_empty T.waiting) then 30
     else 250
   in
   Loop.once ms;
   Curl.pump ();
+  T.pump_powers ();
   (match check with
    | Some (t, c) -> (match t.phase with Checking c' when c' == c -> T.check_step t c (now () +. 0.03) | _ -> ())
    | None -> ());

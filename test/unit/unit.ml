@@ -299,8 +299,50 @@ let specs () =
   check "files of a link" (m.pick = [ 0, max_int, 0; 0, 0, 2; 2, 2, 2; 4, 6, 2 ])
 ;;
 
+let encryption () =
+  let un s = M.unhex (String.concat "" (String.split_on_char ' ' s)) in
+  let hex = Sys_.hex in
+  let xa = un "0102030405060708090a0b0c0d0e0f1011121314" and xb = un "15161718191a1b1c1d1e1f202122232425262728" in
+  let ya = Mse.public xa and yb = Mse.public xb in
+  check "public A"
+    (hex ya
+     = "96e112dab29e8c5272accb9b17b26887ce54a144a4e3b697c7d159b7a817e556b0918db2b4c658e02a87f7e5fb14b18a553e084cbf3dad2d30f16596ccb982d406258c61b30c5c1dae2ddc60bdbd48d79896312aad63238c39e1a633821eb693");
+  check "public B"
+    (hex yb
+     = "a3e981e821087e74b889c5bfc373ec5be9ed09c85282b9cdb6b07dbaabe0ee5138a91e6245657219d1019ce47ed3613f037c6932a69069a3928b146b354e79cbfeaad601d12598943c43b5b5529915b2c604e43fd6f9ced4efbe68f9edfaeee7");
+  let s = Option.get (Mse.secret ya xb) in
+  check "the secret" (Mse.secret yb xa = Some s);
+  check "its value"
+    (hex s
+     = "994aac6c359990cf4f678a1742b587eb1a5248ec7fcc0d0bcfcb12d2461bc1fe25417b70869697d9ca884832f1c5f2a2fd3318c22a5a6ba170d36aac91405457c1e8137b1534a776865ed353f12422ff6afc58435f8bd443f61dd051a37bcdeb");
+  let k = un "0123456789abcdef0123456789abcdef01234567" in
+  check "req1" (hex (Mse.req1 s) = "83c8d8a3d91a5bf40d723666c4258731c8427ccb");
+  check "req2, req3" (hex (Mse.req23 s k) = "1899eaed58b8a45a414a490c1eeacb2a2eb8d4d3" && Mse.unmask s (Mse.req23 s k) = Mse.obf k);
+  let a = Mse.cipher s k ~a:true and b = Mse.cipher s k ~a:false in
+  let vc = String.make 8 '\000' in
+  check "A's stream" (hex (Mse.crypt a vc) = "68f05332bccd1aa6" && hex (Mse.crypt a "\000\000\000\003\000\000\000\068") = "8c2b788769233f32");
+  check "B's stream"
+    (hex (Mse.crypt b vc) = "d2672d44d51699ab" && hex (Mse.crypt b "\000\000\000\002\000\000") = "c4ba6b137af0"
+     && hex (Mse.crypt b "\019BitTorrent protocol") = "be82e5caa2e084f49ecd2e1614bcf6eb24595aaf");
+  let r = Bytes.create 258 in
+  Mse.rc4_key r (un "0102030405");
+  check "rc4, RFC 6229" (hex (Mse.crypt r (String.make 16 '\000')) = "30abbcc7c20b01609f23ee2d5f6bb7df");
+  for _ = 1 to 5 do
+    let a = Mse.random 20 and b = Mse.random 20 in
+    check "both sides agree" (Mse.secret (Mse.public a) b = Mse.secret (Mse.public b) a)
+  done;
+  List.iter
+    (fun (n, y) -> check ("refuses " ^ n) (Mse.secret y xa = None))
+    [ "0", Mse.small 0; "1", Mse.small 1; "P - 1", Mse.last; "P", Mse.prime; "all ones", String.make 96 '\255'; "a short one", "\002" ];
+  let f s m = Mse.find (Bytes.of_string s) 1 (String.length s - 1) m in
+  check "find" (f "abcabd" "abd" = 3 && f "xab" "ab" = 1 && f "abc" "abc" = -1 && f "xxab" "abc" = -1);
+  let t = Sys_.now () in
+  for _ = 1 to 100 do ignore (Mse.public xa) done;
+  Printf.printf "a modular power takes %.2f ms\n" ((Sys_.now () -. t) *. 10.)
+;;
+
 let () =
   let files () = let i = geometry () in chosen i; priorities i in
-  List.iter (fun f -> f ()) [ bencode; metainfo; magnets; sha; network; storage; names; messages; specs; files ];
+  List.iter (fun f -> f ()) [ bencode; metainfo; magnets; sha; network; storage; names; messages; specs; files; encryption ];
   if !failed > 0 then exit 1 else print_endline "all passed"
 ;;

@@ -3,7 +3,7 @@
  (libraries unix tornado_proto)
  (foreign_stubs
   (language c)
-  (names stubs)
+  (names stubs mse_stubs)
   (flags :standard (:include curl-cflags.sexp)))
  (c_library_flags
   (:include curl-libs.sexp)))

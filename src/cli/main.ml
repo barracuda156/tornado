@@ -380,6 +380,12 @@ let () =
       ; "--up", Arg.Int (fun n -> s := { !s with up_limit = max 0 n }), "N  limit the upload speed to N KB/s"
       ; "-p", Arg.Int (fun n -> s := { !s with port = n }), "PORT  listen on PORT (default: 51413)"
       ; "--listen", Arg.Set_string Ctx.listen_on, "ADDR  accept connections on this IPv4 address only"
+      ; ( "--crypt"
+        , Arg.Symbol
+            ( [ "off"; "allowed"; "preferred"; "required" ]
+            , fun x ->
+                s := { !s with crypt = (match x with "off" -> 0 | "allowed" -> 1 | "preferred" -> 2 | _ -> 3) } )
+        , "  encrypted connections to peers (default: preferred)" )
       ; "--no-dht", Arg.Clear Ctx.dht, "  ask only the trackers for peers"
       ; "-v", Arg.Set Sys_.verbose, "  write a log to stderr"
       ; "--engine", Arg.Set engine, "  serve the Tornado app on stdin and stdout"
