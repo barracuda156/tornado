@@ -128,6 +128,34 @@ def main():
         e.send(cmd="remove", id=h, files=1)
         gone(e, h)
         check("remove with files deletes", not os.path.exists(os.path.join(dl, n)))
+
+        # paused before the engine was started: it has not opened the files
+        n = prefix + "paused"
+        blob(os.path.join(dl, n), 20000)
+        h = add(e, work, n)
+        e.send(cmd="pause", id=h)
+        e.wait(lambda l: any(i["id"] == h and i["state"] == "paused" for i in l), 5)
+        e.quit()
+        e = Engine(sys.argv[1], os.path.join(work, "state"), port)
+        e.wait(lambda l: any(i["id"] == h for i in l), 10)
+        e.send(cmd="remove", id=h, files=1)
+        gone(e, h)
+        check("remove with files deletes those of a torrent that was never resumed", not os.path.exists(os.path.join(dl, n)))
+
+        # a file of the user under the torrent's name, while it is still being compared
+        for act in ("remove", "trash"):
+            n = prefix + "mine-" + act
+            p = os.path.join(dl, n)
+            blob(p, 1000000)
+            with open(p, "ab") as f: f.write(bytes(150_000_000))
+            tor, h = torrent(work, n)
+            with open(p, "wb") as f: f.write(b"my own data " * 12_583_334)
+            e.send(cmd="add", src=tor, dir=dl)
+            e.wait(lambda l: any(i["id"] == h and i["state"] == "check" for i in l), 10)
+            e.send(cmd=act, id=h, files=1)
+            gone(e, h)
+            check("%s: a file that may be the user's stays" % act, os.path.exists(p))
+            if os.path.exists(p): os.unlink(p)
     finally:
         e.quit()
         httpd.kill()

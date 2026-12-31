@@ -119,11 +119,18 @@ let pause e =
   save e
 ;;
 
+(* None while it is not known whether the files under the torrent's name are its own *)
+let own_files (t : T.t) =
+  match t.info with
+  | Some i when t.root <> "" -> Some (match t.st with Some st -> st | None -> Storage.create i t.dir t.root)
+  | _ -> None
+;;
+
 let remove e ~files =
   (match e.item with
    | T t ->
      T.pause t;
-     if files then Option.iter Storage.delete t.st
+     if files then Option.iter Storage.delete (own_files t)
    | W w -> if files then Web.delete w else Web.pause w);
   forget e
 ;;
@@ -137,14 +144,7 @@ let trash e =
     | W w ->
       let f = if w.phase = Web.Done then w.name else w.tmp in
       if f = "" then 0 else moved (Filename.concat w.dir f)
-    | T t ->
-      let st =
-        match t.st, t.info with
-        | Some st, _ -> Some st
-        | None, Some i when t.root <> "" -> Some (Storage.create i t.dir t.root)
-        | _ -> None
-      in
-      (match Option.map Storage.trash st with Some (Error n) -> n | _ -> 0)
+    | T t -> (match Option.map Storage.trash (own_files t) with Some (Error n) -> n | _ -> 0)
   in
   if status = 0 then (forget e; Ok ()) else Error (Printf.sprintf "Trash error %d" status)
 ;;
