@@ -28,3 +28,16 @@ done
 echo "== to the end"; time go
 grep -c "is bad" big.log; grep "checked" big.log
 cmp seed/big.bin get/big.bin && echo "ok   big file identical"
+
+# the same from a web server alone, killed once
+kill $A; rm -rf home get; mkdir -p home get
+$PY mktorrent.py bigweb.torrent 4096 - seed/big.bin http://127.0.0.1:17330/ok/big.bin
+$PY httpd.py 17330 seed > httpd.log 2>&1 & H=$!
+trap 'kill $TR $H 2>/dev/null' EXIT; sleep 1
+web() { $T --listen 127.0.0.1 --no-dht -p 17201 -v -d get bigweb.torrent 2>> bigweb.log | tail -1; }
+: > bigweb.log
+web & sleep $((D * 3)); kill -KILL $(ps axo pid,command | grep "[-]p 17201 -v -d get" | awk '{print $1}' | head -1); wait $!
+time web
+grep -c "is bad" bigweb.log
+cmp seed/big.bin get/big.bin && echo "ok   big file from a web server identical"
+rm -rf get home bigweb.torrent
