@@ -72,6 +72,13 @@ let magnets () =
   check "base32 hash"
     (Sys_.hex (M.of_magnet "magnet:?xt=urn:btih:AERUKZ4JVPG66AJDIVTYTK6N54ASGRLH").hash = hex);
   check "no hash" (raises (fun () -> M.of_magnet "magnet:?dn=x"));
+  let name = "A&b+c d\xc3\xa9\xe2\x82\xac%=#" and hash = String.init 20 (fun i -> Char.chr (i * 13)) in
+  let link = M.magnet ~hash ~name ~trackers:[ "http://t/a?x=1&y=2+3"; "udp://u:1/announce" ] in
+  check "magnet starts" (String.sub link 0 20 = "magnet:?xt=urn:btih:");
+  check "magnet has no raw separators" (List.length (String.split_on_char '&' link) = 4 && not (String.contains link ' '));
+  let m = M.of_magnet link in
+  check "magnet round trip" (m.hash = hash && m.title = name && m.tiers = [ [ "http://t/a?x=1&y=2+3" ]; [ "udp://u:1/announce" ] ]);
+  check "magnet without trackers" ((M.of_magnet (M.magnet ~hash ~name:"x" ~trackers:[])).tiers = []);
   check "percent" (M.percent_decode "a%41%zz%4" = "aA%zz%4" && M.percent_decode "%41" = "A")
 ;;
 

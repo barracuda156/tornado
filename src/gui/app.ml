@@ -166,6 +166,23 @@ let no_trash v =
   then Link.command "remove" [ "id", B.Str (B.str_or "" "id" v); "files", B.of_bool true ]
 ;;
 
+let copy_links () =
+  match selection () with
+  | [] -> ()
+  | l -> Link.command "links" [ "ids", B.List (List.map (fun (v : Ipc.view) -> B.Str v.id) l) ]
+;;
+
+let copy_text s =
+  let pb = general () in
+  let kind = constant "NSStringPboardType" in
+  ignore
+    (Objc.(msg_send ~self:pb ~cmd:(selector "declareTypes:owner:") ~typ:(id @-> id @-> returning nsinteger))
+       (array [ kind ]) nil);
+  ignore
+    (Objc.(msg_send ~self:pb ~cmd:(selector "setString:forType:") ~typ:(id @-> id @-> returning bool))
+       (str s) kind)
+;;
+
 let toggle (v : Ipc.view) = command_on [ v ] (if Row.can_pause v then "pause" else "resume")
 
 let clicked () =
@@ -207,6 +224,9 @@ let on_event v =
       badge ();
       int_ (app ()) "requestUserAttention:" 10)
   | "notrash" -> no_trash v
+  | "links" ->
+    let l = List.filter_map (function B.Str s -> Some s | _ -> None) (B.list "links" v) in
+    if l <> [] then copy_text (String.concat "\n" l)
   | _ -> ()
 ;;
 
@@ -358,7 +378,7 @@ let enabled item =
     | "resumeSelected:" -> any Row.can_resume (selection ())
     | "pauseAll:" -> any Row.can_pause (Array.to_list !views)
     | "resumeAll:" -> any Row.can_resume (Array.to_list !views)
-    | "removeSelected:" | "trashSelected:" | "revealSelected:" -> selection () <> []
+    | "removeSelected:" | "trashSelected:" | "revealSelected:" | "copyLinks:" -> selection () <> []
     | "checkSelected:" -> any (fun (v : Ipc.view) -> not v.web) (selection ())
     | "paste:" -> links (pasteboard_text (general ())) <> []
     | _ -> true)
@@ -448,6 +468,7 @@ let controller_class =
          ; action "revealSelected:" (fun _ _ -> List.iter reveal (selection ()))
          ; action "removeSelected:" (fun _ _ -> remove ())
          ; action "trashSelected:" (fun _ _ -> trash ())
+         ; action "copyLinks:" (fun _ _ -> copy_links ())
          ; action "clicked:" (fun _ _ -> clicked ())
          ; action "doubleClicked:" (fun _ _ -> Option.iter reveal (view (get_int !table "clickedRow")))
          ; action "showPreferences:" (fun self _ -> show_prefs self)
@@ -543,7 +564,8 @@ let build_menu target =
           ; menu_item "Paste" "paste:" "v"; menu_item "Select All" "selectAll:" "a" ]
       ; holder "Transfers"
           [ t "Pause" "pauseSelected:" "."; t "Resume" "resumeSelected:" "/"; pause_all; resume_all
-          ; separator (); t "Show in Finder" "revealSelected:" "r"; t "Check Again" "checkSelected:" ""
+          ; separator (); t "Show in Finder" "revealSelected:" "r"; t "Copy Link" "copyLinks:" ""
+          ; t "Check Again" "checkSelected:" ""
           ; separator (); backspace "Remove from List" "removeSelected:" 0x100000
           ; backspace "Move to Trash" "trashSelected:" 0x180000 ]
       ; win ]
@@ -582,7 +604,8 @@ let build_window target =
   let _, context =
     submenu ""
       [ menu_item ~target "Pause" "pauseSelected:" ""; menu_item ~target "Resume" "resumeSelected:" ""
-      ; menu_item ~target "Show in Finder" "revealSelected:" ""; menu_item ~target "Check Again" "checkSelected:" ""
+      ; menu_item ~target "Show in Finder" "revealSelected:" ""; menu_item ~target "Copy Link" "copyLinks:" ""
+      ; menu_item ~target "Check Again" "checkSelected:" ""
       ; separator (); menu_item ~target "Remove from List" "removeSelected:" ""
       ; menu_item ~target "Move to Trash" "trashSelected:" "" ]
   in

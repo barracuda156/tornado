@@ -183,6 +183,21 @@ let percent_decode s =
   Buffer.contents b
 ;;
 
+let percent_encode s =
+  let b = Buffer.create 64 in
+  String.iter
+    (function
+      | ('a' .. 'z' | 'A' .. 'Z' | '0' .. '9' | '-' | '_' | '.' | '~') as c -> Buffer.add_char b c
+      | c -> Buffer.add_string b (Printf.sprintf "%%%02X" (Char.code c)))
+    s;
+  Buffer.contents b
+;;
+
+let magnet ~hash ~name ~trackers =
+  "magnet:?xt=urn:btih:" ^ Sys_.hex hash ^ "&dn=" ^ percent_encode name
+  ^ String.concat "" (List.map (fun u -> "&tr=" ^ percent_encode u) trackers)
+;;
+
 let base32 s =
   if String.length s <> 32 then raise Not_found;
   let out = Bytes.create 20 in
@@ -218,9 +233,10 @@ let of_magnet s =
          | None -> None
          | Some i ->
            let v = String.sub kv (i + 1) (String.length kv - i - 1) in
-           Some (String.lowercase_ascii (String.sub kv 0 i), percent_decode v))
+           Some (String.lowercase_ascii (String.sub kv 0 i), v))
   in
-  let plus = String.map (function '+' -> ' ' | c -> c) in
+  let plus s = percent_decode (String.map (function '+' -> ' ' | c -> c) s) in
+  let args = List.map (fun (k, v) -> k, if k = "dn" then v else percent_decode v) args in
   let hash =
     List.find_map
       (fun (k, v) ->

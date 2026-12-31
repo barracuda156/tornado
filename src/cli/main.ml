@@ -81,6 +81,12 @@ let service dir =
          match Engine.trash e with
          | Ok () -> ()
          | Error msg -> send (Dict [ "ev", Str "notrash"; "id", Str v.id; "name", Str v.name; "msg", Str msg ]))
+     | "links" ->
+       let ids = List.filter_map (function B.Str s -> Some s | _ -> None) (B.list "ids" v) in
+       send
+         (Dict
+            [ "ev", Str "links"
+            ; "links", List (List.filter_map (fun i -> Option.map (fun e -> B.Str (Engine.link e)) (Engine.find i)) ids) ])
      | "set" ->
        Ctx.settings := Ipc.settings_of_b !Ctx.settings (Option.value (B.get "s" v) ~default:(B.Dict []));
        Ctx.apply ();

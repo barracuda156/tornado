@@ -149,6 +149,15 @@ let trash e =
   if status = 0 then (forget e; Ok ()) else Error (Printf.sprintf "Trash error %d" status)
 ;;
 
+(* a magnet link for a torrent, the address of a web download *)
+let link e =
+  match e.item with
+  | W w -> w.url
+  | T t ->
+    Metainfo.magnet ~hash:t.hash ~name:t.title
+      ~trackers:(List.concat_map (fun (x : Tracker.tier) -> x.urls) t.tiers)
+;;
+
 let ensure_dir dir =
   (* never recreate the mount point of a volume that is away *)
   if Sys.file_exists dir then Ok ()
