@@ -10,6 +10,7 @@ type state =
   | Seeding
   | Finished
   | Paused
+  | Waiting       (* for its turn *)
   | Retrying      (* web download, waiting to try again *)
   | Failed
 
@@ -36,11 +37,14 @@ type settings =
   ; up_limit : int
   ; port : int
   ; ratio : int         (* percent; stop seeding there. 0: do not seed, -1: no limit *)
+  ; active : int        (* downloads at the same time, 0: no limit *)
   }
+
+let defaults = { dir = ""; down_limit = 0; up_limit = 0; port = 51413; ratio = 200; active = 5 }
 
 let states =
   [ Checking, "check"; Metadata, "meta"; Connecting, "conn"; Downloading, "down"
-  ; Seeding, "seed"; Finished, "done"; Paused, "paused"; Retrying, "retry"; Failed, "error" ]
+  ; Seeding, "seed"; Finished, "done"; Paused, "paused"; Waiting, "wait"; Retrying, "retry"; Failed, "error" ]
 ;;
 
 let view_to_b v =
@@ -67,7 +71,7 @@ let view_of_b b =
 let settings_to_b s =
   B.Dict
     [ "dir", Str s.dir; "down", B.of_int s.down_limit; "up", B.of_int s.up_limit
-    ; "port", B.of_int s.port; "ratio", B.of_int s.ratio ]
+    ; "port", B.of_int s.port; "ratio", B.of_int s.ratio; "active", B.of_int s.active ]
 ;;
 
 let settings_of_b d b =
@@ -75,7 +79,8 @@ let settings_of_b d b =
   ; down_limit = max 0 (B.int_or d.down_limit "down" b)
   ; up_limit = max 0 (B.int_or d.up_limit "up" b)
   ; port = (let p = B.int_or d.port "port" b in if p > 0 && p < 65536 then p else d.port)
-  ; ratio = B.int_or d.ratio "ratio" b }
+  ; ratio = B.int_or d.ratio "ratio" b
+  ; active = max 0 (B.int_or d.active "active" b) }
 ;;
 
 let frame v =

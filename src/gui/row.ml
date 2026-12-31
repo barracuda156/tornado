@@ -62,6 +62,7 @@ let below (v : Ipc.view) =
   | Seeding -> Printf.sprintf "Seeding to %d of %d peer%s%s" v.receivers v.peers (plural v.peers) speeds
   | Finished -> "Complete"
   | Paused -> "Paused"
+  | Waiting -> "Waiting for other downloads"
   | Failed -> v.note
 ;;
 
@@ -137,13 +138,16 @@ let reveal_image =
 
 let can_pause (v : Ipc.view) =
   match v.state with
-  | Checking | Metadata | Connecting | Downloading | Seeding | Retrying -> true
+  | Checking | Metadata | Connecting | Downloading | Seeding | Retrying | Waiting -> true
   | Finished | Paused | Failed -> false
 ;;
 
 let can_resume (v : Ipc.view) =
-  match v.state with Paused | Failed -> true | Finished -> not v.web | _ -> false
+  match v.state with Paused | Failed | Waiting -> true | Finished -> not v.web | _ -> false
 ;;
+
+(* the button: a waiting transfer is started at once *)
+let offers_pause (v : Ipc.view) = can_pause v && v.state <> Waiting
 
 let draw (v : Ipc.view) frame ~dark =
   let x, y, w, _ = coords frame in
@@ -171,7 +175,7 @@ let draw (v : Ipc.view) frame ~dark =
           | _ -> grey))
       (rect (left +. 1.) (by +. 1.) done_ (bh -. 2.));
   let right = x +. w in
-  if can_pause v then draw_image (Lazy.force pause_image) (rect (right -. pause_at) (y +. 31.) button button)
+  if offers_pause v then draw_image (Lazy.force pause_image) (rect (right -. pause_at) (y +. 31.) button button)
   else if can_resume v
   then draw_image (Lazy.force resume_image) (rect (right -. pause_at) (y +. 31.) button button);
   draw_image (Lazy.force reveal_image) (rect (right -. reveal_at) (y +. 31.) button button);

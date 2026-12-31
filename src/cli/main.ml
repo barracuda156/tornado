@@ -40,9 +40,7 @@ let service dir =
       wait (n - 1)
   in
   wait 1200;
-  let default =
-    { Ipc.dir = Filename.concat home "Downloads"; down_limit = 0; up_limit = 0; port = 51413; ratio = 200 }
-  in
+  let default = { Ipc.defaults with dir = Filename.concat home "Downloads" } in
   let settings =
     match B.decode (Sys_.read_file (Filename.concat dir "settings")) with
     | v -> Ipc.settings_of_b default v
@@ -73,7 +71,10 @@ let service dir =
         | Error e -> problem e)
      | "pause" -> entry Engine.pause
      | "resume" -> entry Engine.resume
-     | "check" -> entry (fun e -> match e.item with Engine.T t -> Torrent.recheck t | W _ -> ())
+     | "move" ->
+       let ids = List.filter_map (function B.Str s -> Some s | _ -> None) (B.list "ids" v) in
+       Engine.move ids (B.str_or "" "to" v)
+     | "check" -> entry (fun e -> match e.item with Engine.T _ -> Engine.recheck e | W _ -> ())
      | "remove" -> entry (Engine.remove ~files:(B.bool "files" v))
      | "trash" ->
        entry (fun e ->
@@ -167,6 +168,7 @@ let line (v : Ipc.view) =
     | Seeding -> Printf.sprintf "seeding, %s/s, %d peers, %s sent" (sz (Int64.of_int v.up)) v.receivers (sz v.uploaded)
     | Finished -> "done, " ^ sz v.total
     | Paused -> "stopped"
+    | Waiting -> "waiting for its turn"
     | Retrying -> "waiting: " ^ v.note
     | Failed -> v.note
   in
@@ -275,7 +277,7 @@ let run dir seed check sources =
 let () =
   let dir = ref "." and seed = ref false and check = ref false and engine = ref false in
   let state = ref support and sources = ref [] in
-  let s = ref { Ipc.dir = "."; down_limit = 0; up_limit = 0; port = 51413; ratio = 0 } in
+  let s = ref { Ipc.defaults with dir = "."; ratio = 0; active = 0 } in
   let spec =
     Arg.align
       [ "-d", Arg.Set_string dir, "DIR  download into DIR (default: the current folder)"

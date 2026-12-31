@@ -183,7 +183,12 @@ let copy_text s =
        (str s) kind)
 ;;
 
-let toggle (v : Ipc.view) = command_on [ v ] (if Row.can_pause v then "pause" else "resume")
+let move where =
+  Link.command "move"
+    [ "ids", B.List (List.map (fun (v : Ipc.view) -> B.Str v.id) (selection ())); "to", Str where ]
+;;
+
+let toggle (v : Ipc.view) = command_on [ v ] (if Row.offers_pause v then "pause" else "resume")
 
 let clicked () =
   match view (get_int !table "clickedRow") with
@@ -214,8 +219,7 @@ let on_event v =
   match B.str_or "" "ev" v with
   | "list" -> restarts := 0; on_list v
   | "settings" ->
-    let d = { Ipc.dir = ""; down_limit = 0; up_limit = 0; port = 51413; ratio = 200 } in
-    settings := Option.map (Ipc.settings_of_b d) (B.get "s" v)
+    settings := Option.map (Ipc.settings_of_b Ipc.defaults) (B.get "s" v)
   | "error" -> ignore (alert "The transfer could not be added" (B.str_or "" "msg" v) [ "OK" ])
   | "done" ->
     if not (get_int (app ()) "isActive" land 255 <> 0)
@@ -255,6 +259,7 @@ type prefs =
   ; p_up : Objc.object_t
   ; p_port : Objc.object_t
   ; p_ratio : Objc.object_t
+  ; p_active : Objc.object_t
   }
 
 let prefs : prefs option ref = ref None
@@ -281,16 +286,17 @@ let make_window title w h mask =
 ;;
 
 let make_prefs target =
-  let win = make_window "Preferences" 460. 236. 3 in
+  let win = make_window "Preferences" 460. 270. 3 in
   let content = get win "contentView" in
   let add v = call1 content "addSubview:" v; v in
-  let row i text = ignore (add (label ~right:true text 12. (198. -. (34. *. float_of_int i)) 150.)) in
-  let y i = 195. -. (34. *. float_of_int i) in
+  let row i text = ignore (add (label ~right:true text 12. (232. -. (34. *. float_of_int i)) 150.)) in
+  let y i = 229. -. (34. *. float_of_int i) in
   row 0 "Download to:";
   row 1 "Download limit:";
   row 2 "Upload limit:";
   row 3 "Seed torrents:";
-  row 4 "Port for peers:";
+  row 4 "Downloads at once:";
+  row 5 "Port for peers:";
   let dir = add (field 170. (y 0) 190. 22.) in
   int_ (get dir "cell") "setLineBreakMode:" 5;
   ignore (add (button target "Choose\xe2\x80\xa6" "chooseFolder:" 362. (y 0 -. 4.) 92.));
@@ -306,14 +312,16 @@ let make_prefs target =
          (rect 168. (y 3 -. 2.) 160. 26.) false)
   in
   List.iter (fun (t, _) -> call1 ratio "addItemWithTitle:" (str t)) ratios;
-  let port = add (field 170. (y 4) 70. 22.) in
-  ignore (add (label "used after a restart" 246. (y 4 +. 3.) 180.));
+  let active = add (field 170. (y 4) 70. 22.) in
+  ignore (add (label "(0: no limit)" 246. (y 4 +. 3.) 180.));
+  let port = add (field 170. (y 5) 70. 22.) in
+  ignore (add (label "used after a restart" 246. (y 5 +. 3.) 180.));
   let ok = add (button target "Save" "savePreferences:" 362. 12. 86.) in
   call1 ok "setKeyEquivalent:" (str "\r");
   let cancel = add (button target "Cancel" "closePreferences:" 274. 12. 86.) in
   call1 cancel "setKeyEquivalent:" (str "\027");
   call win "center";
-  { p_window = win; p_dir = dir; p_down = down; p_up = up; p_port = port; p_ratio = ratio }
+  { p_window = win; p_dir = dir; p_down = down; p_up = up; p_port = port; p_ratio = ratio; p_active = active }
 ;;
 
 let show_prefs target =
@@ -326,6 +334,7 @@ let show_prefs target =
     set p.p_down (string_of_int s.down_limit);
     set p.p_up (string_of_int s.up_limit);
     set p.p_port (string_of_int s.port);
+    set p.p_active (string_of_int s.active);
     let rec index i = function [] -> 2 | (_, r) :: l -> if r = s.ratio then i else index (i + 1) l in
     int_ p.p_ratio "selectItemAtIndex:" (index 0 ratios);
     call1 p.p_window "makeKeyAndOrderFront:" nil
@@ -341,7 +350,8 @@ let save_prefs () =
       ; down_limit = num p.p_down s.down_limit
       ; up_limit = num p.p_up s.up_limit
       ; port = num p.p_port s.port
-      ; ratio = snd (List.nth ratios (max 0 (get_int p.p_ratio "indexOfSelectedItem"))) }
+      ; ratio = snd (List.nth ratios (max 0 (get_int p.p_ratio "indexOfSelectedItem")))
+      ; active = num p.p_active s.active }
     in
     if Sys.file_exists s.dir && Sys.is_directory s.dir
     then (
@@ -379,6 +389,7 @@ let enabled item =
     | "pauseAll:" -> any Row.can_pause (Array.to_list !views)
     | "resumeAll:" -> any Row.can_resume (Array.to_list !views)
     | "removeSelected:" | "trashSelected:" | "revealSelected:" | "copyLinks:" -> selection () <> []
+    | "moveUp:" | "moveDown:" -> selection () <> [] && Array.length !views > 1
     | "checkSelected:" -> any (fun (v : Ipc.view) -> not v.web) (selection ())
     | "paste:" -> links (pasteboard_text (general ())) <> []
     | _ -> true)
@@ -466,6 +477,8 @@ let controller_class =
          ; action "resumeAll:" (fun _ _ -> command_on (List.filter Row.can_resume (Array.to_list !views)) "resume")
          ; action "checkSelected:" (fun _ _ -> command_on (selection ()) "check")
          ; action "revealSelected:" (fun _ _ -> List.iter reveal (selection ()))
+         ; action "moveUp:" (fun _ _ -> move "up")
+         ; action "moveDown:" (fun _ _ -> move "down")
          ; action "removeSelected:" (fun _ _ -> remove ())
          ; action "trashSelected:" (fun _ _ -> trash ())
          ; action "copyLinks:" (fun _ _ -> copy_links ())
@@ -543,6 +556,11 @@ let build_menu target =
     int_ i "setKeyEquivalentModifierMask:" mask;
     i
   in
+  let with_option title action key =
+    let i = t title action key in
+    int_ i "setKeyEquivalentModifierMask:" 0x180000;
+    i
+  in
   let resume_all = t "Resume All" "resumeAll:" "" and pause_all = t "Pause All" "pauseAll:" "" in
   let win, win_menu =
     submenu "Window"
@@ -564,6 +582,7 @@ let build_menu target =
           ; menu_item "Paste" "paste:" "v"; menu_item "Select All" "selectAll:" "a" ]
       ; holder "Transfers"
           [ t "Pause" "pauseSelected:" "."; t "Resume" "resumeSelected:" "/"; pause_all; resume_all
+          ; separator (); with_option "Move Up" "moveUp:" "\xef\x9c\x80"; with_option "Move Down" "moveDown:" "\xef\x9c\x81"
           ; separator (); t "Show in Finder" "revealSelected:" "r"; t "Copy Link" "copyLinks:" ""
           ; t "Check Again" "checkSelected:" ""
           ; separator (); backspace "Remove from List" "removeSelected:" 0x100000

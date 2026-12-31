@@ -1,9 +1,7 @@
 (* What all transfers of the process share. *)
 open Tornado_proto
 
-let settings =
-  ref { Ipc.dir = "."; down_limit = 0; up_limit = 0; port = 51413; ratio = 200 }
-;;
+let settings = ref { Ipc.defaults with dir = "." }
 
 let peer_id = ref ""
 let key = ref 0

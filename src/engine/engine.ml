@@ -7,8 +7,11 @@ type item = T of T.t | W of Web.t
 
 type entry =
   { item : item
-  ; seq : int
+  ; mutable seq : int
   ; mutable info_saved : bool
+  ; mutable queued : bool      (* waits until fewer others download *)
+  ; mutable had : int64
+  ; mutable moved : float      (* when data last came in *)
   }
 
 type event =
@@ -19,7 +22,13 @@ let entries : entry list ref = ref []
 let seq = ref 0
 let emit : (event -> unit) ref = ref ignore
 let id e = match e.item with T t -> hex t.hash | W w -> w.id
-let view e = match e.item with T t -> T.view t | W w -> Web.view w
+
+let view e =
+  let v = match e.item with T t -> T.view t | W w -> Web.view w in
+  if e.queued then { v with state = Waiting } else v
+;;
+
+let entry item seq info_saved = { item; seq; info_saved; queued = false; had = 0L; moved = now () }
 let find i = List.find_opt (fun e -> id e = i) !entries
 let file e ext = Filename.concat !Ctx.save_dir (id e ^ ext)
 
@@ -74,15 +83,88 @@ let load_item name =
         in
         T (T.of_b v info))
     in
-    let e = { item; seq = B.int_or 0 "seq" v; info_saved = (match item with T { info = None; _ } -> false | _ -> true) } in
+    let e = entry item (B.int_or 0 "seq" v) (match item with T { info = None; _ } -> false | _ -> true) in
     seq := max !seq e.seq;
     Some e
 ;;
 
+(* ---- the queue: the list in its order ---- *)
+
+let set_dirty e = match e.item with T t -> t.dirty <- true | W w -> w.dirty <- true
+let incomplete e = match e.item with T t -> not (T.complete t) | W w -> w.phase <> Web.Done
+
+let downloading e =
+  match e.item with
+  | T { phase = Meta | Checking _ | Running; _ } -> incomplete e
+  | T _ -> false
+  | W w -> w.phase = Web.Active
+;;
+
+(* a download that gets nothing for a while does not keep others waiting *)
+let stalled = 300.
+
+let room () =
+  let max = !Ctx.settings.active and n = now () in
+  max = 0 || List.length (List.filter (fun e -> downloading e && n -. e.moved < stalled) !entries) < max
+;;
+
+let start_now e =
+  e.queued <- false;
+  e.moved <- now ();
+  match e.item with T t -> T.start t | W w -> Web.start w
+;;
+
+let start e =
+  if incomplete e && !Ctx.settings.active > 0 && (List.exists (fun x -> x.queued) !entries || not (room ()))
+  then (
+    (match e.item with T t -> t.paused <- false | W w -> w.paused <- false);
+    e.queued <- true;
+    set_dirty e)
+  else start_now e
+;;
+
+let schedule () =
+  let n = now () in
+  List.iter
+    (fun e ->
+      let have = match e.item with T t -> t.downloaded | W w -> Web.have w in
+      if have <> e.had || (match e.item with T { phase = Checking _; _ } -> true | _ -> false)
+      then (
+        e.had <- have;
+        e.moved <- n);
+      if e.queued && room () then start_now e)
+    !entries
+;;
+
+let move ids where =
+  let is e = List.mem (id e) ids in
+  let rec up = function
+    | a :: b :: l when is b && not (is a) -> b :: up (a :: l)
+    | a :: l -> a :: up l
+    | [] -> []
+  in
+  let sel, rest = List.partition is !entries in
+  entries
+  := (match where with
+      | "top" -> sel @ rest
+      | "bottom" -> rest @ sel
+      | "up" -> up !entries
+      | "down" -> List.rev (up (List.rev !entries))
+      | _ -> !entries);
+  List.iteri
+    (fun i e ->
+      if e.seq <> i + 1
+      then (
+        e.seq <- i + 1;
+        set_dirty e))
+    !entries;
+  seq := List.length !entries
+;;
+
 let begin_item e =
   match e.item with
-  | T t -> if t.paused then t.phase <- Stopped else T.start t
-  | W w -> if not w.paused then Web.start w
+  | T t -> if t.paused then t.phase <- Stopped else start e
+  | W w -> if not w.paused then start e
 ;;
 
 let load_all () =
@@ -98,7 +180,7 @@ let load_all () =
 
 let insert item =
   incr seq;
-  let e = { item; seq = !seq; info_saved = false } in
+  let e = entry item !seq false in
   entries := !entries @ [ e ];
   begin_item e;
   save e;
@@ -106,15 +188,20 @@ let insert item =
 ;;
 
 let resume e =
-  match e.item with
-  | T t ->
-    (match t.phase with
-     | Stopped | Failed _ -> T.start t
-     | _ -> ())
-  | W w -> Web.start w
+  if e.queued then start_now e
+  else (
+    match e.item with
+    | T { phase = Stopped | Failed _; _ } | W { phase = Stopped | Failed _; _ } -> start e
+    | _ -> ())
+;;
+
+let recheck e =
+  e.queued <- false;
+  match e.item with T t -> T.recheck t | W _ -> ()
 ;;
 
 let pause e =
+  e.queued <- false;
   (match e.item with T t -> T.pause t | W w -> Web.pause w);
   save e
 ;;
@@ -177,7 +264,7 @@ let add_meta (m : Metainfo.t) dir =
       T.halt t;
       t.info <- m.info;
       t.title <- m.title;
-      if not t.paused then T.start t);
+      if not (t.paused || e.queued) then T.start t);
     t.dirty <- true;
     Ok e
   | Some e -> Ok e
@@ -393,6 +480,7 @@ let tick dt =
   List.iter (fun e -> match e.item with T t -> T.tick t dt | W w -> Web.tick w dt) !entries;
   Tracker.udp_tick ();
   Dht.tick ();
+  schedule ();
   keep_awake
     (List.exists
        (fun e ->
