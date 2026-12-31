@@ -2,7 +2,8 @@
 """evil.py PORT MODE TORRENT DATA TRACKERPORT: a peer that misbehaves
 corrupt: flips bytes in every block   silent: unchokes, never sends   garbage: noise after the handshake
 huge: announces an endless message    half: closes after 20 blocks    lazy: accepts, says nothing
-wrongpiece: bad indexes and lengths   good: behaves (for comparison)"""
+wrongpiece: bad indexes and lengths   good: behaves (for comparison)
+metasize: lies about the size of the metadata   metabad: sends wrong metadata   metasilent: sends none"""
 import hashlib, os, re, socket, struct, sys, threading, urllib.parse, urllib.request
 port, mode, tor, data, trk = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
 raw = open(tor, "rb").read()
@@ -22,8 +23,27 @@ def rd(s, k):
         b += c
     return b
 
+def serve_meta(s):
+    s.sendall(b"\x13BitTorrent protocol" + bytes(5) + b"\x10\0\0" + h + pid)
+    total = len(info) * 5 if mode == "metasize" else len(info)
+    def ext(k, d, tail=b""):
+        s.sendall(struct.pack(">IBB", 2 + len(d) + len(tail), 20, k) + d + tail)
+    ext(0, b"d1:md11:ut_metadatai3ee13:metadata_sizei%dee" % total)
+    print("claimed", total, flush=True)
+    while True:
+        l = struct.unpack(">I", rd(s, 4))[0]
+        if l == 0: continue
+        m = rd(s, l)
+        if m[0] != 20 or m[1] != 3 or mode == "metasilent": continue
+        p = int(re.search(rb"5:piecei(\d+)e", m)[1])
+        d = info[p * 16384:(p + 1) * 16384]
+        if mode == "metabad": d = bytes(len(d))
+        if len(d) < min(16384, total - p * 16384): ext(1, b"d8:msg_typei2e5:piecei%dee" % p)
+        else: ext(1, b"d8:msg_typei1e5:piecei%de10:total_sizei%dee" % (p, total), d)
+
 def serve(s):
     try:
+        if mode.startswith("meta"): rd(s, 68); serve_meta(s)
         if mode == "lazy": rd(s, 10**9)
         rd(s, 68)
         s.sendall(b"\x13BitTorrent protocol" + bytes(8) + h + pid)

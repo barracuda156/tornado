@@ -50,7 +50,11 @@ and peer =
   ; mutable fast : bool
   ; mutable ext : bool
   ; mutable x_meta : int     (* the peer's number for ut_metadata, 0: none *)
-  ; mutable meta_req : float
+  ; mutable x_size : int     (* the size of the metadata, as it says *)
+  ; meta : Buffer.t          (* the metadata so far, all from this peer *)
+  ; mutable meta_req : float (* a piece was asked for at, 0: none *)
+  ; mutable meta_from : float
+  ; mutable meta_next : float  (* do not ask before *)
   ; mutable choked : bool    (* the peer does not serve us *)
   ; mutable choking : bool   (* we do not serve the peer *)
   ; mutable interested : bool
@@ -81,7 +85,7 @@ and cand =
   ; mutable fails : int
   ; mutable due : float
   ; mutable live : bool
-  ; mutable never : bool     (* it is ourselves *)
+  ; mutable never : bool     (* it is ourselves, or a liar *)
   ; mutable seed : bool
   }
 
@@ -134,9 +138,6 @@ and t =
   ; mutable next_choke : float
   ; mutable next_lucky : float
   ; mutable lucky : peer option
-  ; mutable msize : int
-  ; mutable mbuf : Bytes.t
-  ; mutable mgot : float array   (* infinity: here, else when it was asked for *)
   ; mutable dirty : bool         (* to be saved *)
   ; mutable clean : bool         (* everything claimed is on the platter *)
   ; mutable syncing : bool
@@ -609,6 +610,44 @@ let meta_piece = 16384
 
 let got_metadata : (t -> string -> unit) ref = ref (fun _ _ -> ())
 
+(* Each peer sends all of it into a buffer of its own, so one that lies about the size or
+   the contents spoils nothing else. *)
+let ask_metadata p n =
+  p.meta_req <- n;
+  extended p p.x_meta (Dict [ "msg_type", Int 0L; "piece", B.of_int (Buffer.length p.meta / meta_piece) ]) ""
+;;
+
+(* three peers at a time; those that take long do not count *)
+let request_metadata t =
+  let n = now () in
+  List.iter
+    (fun p -> if p.meta_req > 0. && n -. p.meta_req > 10. then (p.meta_req <- 0.; p.meta_next <- n +. 10.))
+    t.peers;
+  let busy = List.length (List.filter (fun p -> p.meta_req > 0. && n -. p.meta_from < 20.) t.peers) in
+  List.filter
+    (fun p -> p.stage = Open && p.x_meta > 0 && p.x_size > 0 && p.meta_req = 0. && p.meta_next <= n)
+    t.peers
+  |> List.sort (fun a b -> compare (a.meta_next, a.since) (b.meta_next, b.since))
+  |> List.iteri (fun i p -> if i < 3 - busy then (p.meta_from <- n; ask_metadata p n))
+;;
+
+let got_metadata_piece t p i s =
+  let have = Buffer.length p.meta in
+  if i * meta_piece = have && String.length s = min meta_piece (p.x_size - have)
+  then (
+    Buffer.add_string p.meta s;
+    if Buffer.length p.meta < p.x_size then ask_metadata p (now ())
+    else (
+      let raw = Buffer.contents p.meta in
+      if Sha1.string raw = t.hash
+      then (
+        List.iter (fun q -> Buffer.reset q.meta; q.meta_req <- 0.) t.peers;
+        !got_metadata t raw)
+      else (
+        Option.iter (fun c -> c.never <- true) p.cand;
+        close p "sends bad metadata")))
+;;
+
 let on_extended t p b o n =
   let id = u8 b o in
   let s = Bytes.sub_string b (o + 1) (n - 1) in
@@ -628,10 +667,7 @@ let on_extended t p b o n =
           | _ -> ())
        | _ -> ());
       match B.int "metadata_size" v with
-      | Some n when t.info = None && t.msize = 0 && n > 0 && n <= 8388608 ->
-        t.msize <- n;
-        t.mbuf <- Bytes.create n;
-        t.mgot <- Array.make ((n + meta_piece - 1) / meta_piece) 0.
+      | Some n when t.info = None && p.x_size = 0 && n > 0 && n <= 8388608 -> p.x_size <- n
       | _ -> ())
     else if id = 1
     then (
@@ -647,45 +683,15 @@ let on_extended t p b o n =
         else extended p p.x_meta (Dict [ "msg_type", Int 2L; "piece", B.of_int i ]) ""
       | 0, None when p.x_meta > 0 ->
         extended p p.x_meta (Dict [ "msg_type", Int 2L; "piece", B.of_int i ]) ""
-      | 1, None when i >= 0 && i < Array.length t.mgot && t.mgot.(i) < infinity ->
-        let len = String.length s - used in
-        if len = min meta_piece (t.msize - (i * meta_piece))
-        then (
-          Bytes.blit_string s used t.mbuf (i * meta_piece) len;
-          t.mgot.(i) <- infinity;
-          p.meta_req <- 0.;
-          if Array.for_all (fun x -> x = infinity) t.mgot
-          then (
-            let raw = Bytes.to_string t.mbuf in
-            t.msize <- 0;
-            t.mgot <- [||];
-            if Sha1.string raw = t.hash then !got_metadata t raw
-            else log "%s: bad metadata" t.title))
+      | 1, None when i >= 0 && i < 1024 -> got_metadata_piece t p i (String.sub s used (String.length s - used))
+      | 2, None ->
+        p.meta_req <- 0.;
+        p.meta_next <- now () +. 10.
       | _ -> ())
     else if id = 2 && not (is_private t)
     then (
       List.iter (add_peer t) (Net.peers 4 (B.str_or "" "added" v));
       List.iter (add_peer t) (Net.peers 16 (B.str_or "" "added6" v)))
-;;
-
-let request_metadata t =
-  let n = now () in
-  if t.msize > 0
-  then
-    List.iter
-      (fun p ->
-        if p.stage = Open && p.x_meta > 0 && n -. p.meta_req > 10.
-        then (
-          let best = ref (-1) in
-          Array.iteri
-            (fun i at -> if n -. at > 10. && at < infinity && !best < 0 then best := i)
-            t.mgot;
-          if !best >= 0
-          then (
-            t.mgot.(!best) <- n;
-            p.meta_req <- n;
-            extended p p.x_meta (Dict [ "msg_type", Int 0L; "piece", B.of_int !best ]) "")))
-      t.peers
 ;;
 
 (* ---- serving ---- *)
@@ -949,7 +955,8 @@ let make_peer fd ip port ~incoming tor cand =
   let p =
     { fd; ip; port; incoming; since = n; src = None; inb = Buf.create 2048; outb = Buf.create 512
     ; chunk = 2048; stage = (if incoming then Shaking else Connecting); tor; cand; pid = ""
-    ; fast = false; ext = false; x_meta = 0; meta_req = 0.; choked = true; choking = true
+    ; fast = false; ext = false; x_meta = 0; x_size = 0; meta = Buffer.create 0
+    ; meta_req = 0.; meta_from = 0.; meta_next = 0.; choked = true; choking = true
     ; interested = false; wants = false; bits = Bytes.empty; nbits = 0; useful = 0
     ; early = { e_bits = ""; e_all = false; e_have = [] }; reqs = []; nreqs = 0
     ; asks = Queue.create (); down = Rate.create (); up = Rate.create (); last_in = n
@@ -1179,8 +1186,7 @@ let create ~hash ~dir ~title ~info ~tiers =
   ; avail = [||]; ndone = 0; nbytes = 0L; actives = []; untouched = 0; gen = 0; sizes = [||]
   ; suspect = Hashtbl.create 4; peers = []; known = Hashtbl.create 64; banned = Hashtbl.create 4
   ; t_down = Rate.create (); t_up = Rate.create (); uploaded = 0L; downloaded = 0L; next_dht = 0.
-  ; next_choke = 0.; next_lucky = 0.; lucky = None; msize = 0; mbuf = Bytes.empty; mgot = [||]
-  ; dirty = true; clean = false; syncing = false; finished_now = false }
+  ; next_choke = 0.; next_lucky = 0.; lucky = None; dirty = true; clean = false; syncing = false; finished_now = false }
 ;;
 
 let () =
