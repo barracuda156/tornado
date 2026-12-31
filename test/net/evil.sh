@@ -14,6 +14,7 @@ for m in corrupt silent garbage huge half lazy wrongpiece; do
   until grep -q ready evil.log; do sleep 0.2; done
   s=$(date +%s)
   HOME=$W/home $T --listen 127.0.0.1 --no-dht -p 17202 -v -d get mid.torrent > /dev/null 2> evil-$m.log
+  grep -q ":17102 closed: sends" evil-$m.log && echo "FAIL $m: the honest peer was banned"
   cmp seed/mid.bin get/mid.bin && echo "ok   $m, $(($(date +%s)-s)) s, bad pieces $(grep -c 'is bad' evil-$m.log), $(grep ":$port closed" evil-$m.log | sed 's/.*closed: //' | sort | uniq -c | tr -s ' \n' ' ')"
   kill $E; wait $E 2>/dev/null
 done

@@ -419,9 +419,14 @@ let fail t why =
 
 (* ---- pieces ---- *)
 
+let drop_liar p why =
+  Option.iter (fun c -> c.never <- true) p.cand;
+  close p why
+;;
+
 let ban t p why =
   Hashtbl.replace t.banned p.ip ();
-  close p why
+  drop_liar p why
 ;;
 
 let done_cb : (t -> unit) ref = ref ignore
@@ -466,12 +471,12 @@ let piece_done t a =
     t.untouched <- t.untouched + 1;
     drop_active t a;
     Hashtbl.replace t.suspect a.index ();
-    let alone = match a.from with [ _ ] -> true | _ -> false in
-    List.iter
-      (fun p ->
-        p.strikes <- (p.strikes + if alone then 3 else 1);
-        if p.strikes >= 5 then ban t p "sends bad data")
-      a.from)
+    (* of several senders any may be the bad one: the next try has only one *)
+    match a.from with
+    | [ p ] ->
+      p.strikes <- p.strikes + 1;
+      if p.strikes >= 2 then ban t p "sends bad data"
+    | _ -> ())
 ;;
 
 let got_block t p index ofs len buf at =
@@ -643,9 +648,7 @@ let got_metadata_piece t p i s =
       then (
         List.iter (fun q -> Buffer.reset q.meta; q.meta_req <- 0.) t.peers;
         !got_metadata t raw)
-      else (
-        Option.iter (fun c -> c.never <- true) p.cand;
-        close p "sends bad metadata")))
+      else drop_liar p "sends bad metadata"))
 ;;
 
 let on_extended t p b o n =
