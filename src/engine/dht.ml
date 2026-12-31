@@ -68,7 +68,7 @@ let finish l =
         if token <> ""
         then
           send n "announce_peer"
-            [ "implied_port", Int 0L; "info_hash", Str l.target; "port", B.of_int !Ctx.port
+            [ "implied_port", Int 0L; "info_hash", Str l.target; "port", B.of_int (Ctx.announce_port ())
             ; "token", Str token ]
             (new_tid ()))
       (take 8 l.closest)

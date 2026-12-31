@@ -10,6 +10,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <netdb.h>
+#include <net/if.h>
+#include <net/route.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
@@ -345,6 +347,7 @@ struct transfer {
   int partial;           /* the reply was 206 */
   int no_range;          /* a request for a later part got the whole file */
   int hit_end, io_errno;
+  int stream, paused;    /* kept in memory, taken away with tn_curl_take */
   CURLcode rc;
   long status;
   curl_off_t pos, end;   /* next byte to write; last byte wanted or -1 */
@@ -451,9 +454,9 @@ static int accept_reply(struct transfer *t)
     t->partial = 1;
     return 1;
   }
-  if (t->pos > 0) { t->no_range = 1; return 0; }
+  if (t->pos > 0 || (t->stream && t->ranged)) { t->no_range = 1; return 0; }
   t->total = len;
-  t->end = -1;
+  if (!t->stream) t->end = -1;
   return 1;
 }
 
@@ -494,6 +497,23 @@ static size_t on_mem_data(char *p, size_t size, size_t nmemb, void *u)
   return n;
 }
 
+#define STREAM_MAX 524288
+
+static size_t on_stream_data(char *p, size_t size, size_t nmemb, void *u)
+{
+  struct transfer *t = u;
+  size_t n = size * nmemb, r;
+  if (t->first && !accept_reply(t)) return 0;
+  if (t->len + n > STREAM_MAX) { t->paused = 1; return CURL_WRITEFUNC_PAUSE; }
+  if (t->end >= 0 && t->pos + (curl_off_t)n > t->end + 1) {
+    t->hit_end = 1;
+    n = t->end + 1 > t->pos ? (size_t)(t->end + 1 - t->pos) : 0;
+  }
+  r = on_mem_data(p, 1, n, t);
+  t->pos += r;
+  return t->hit_end ? 0 : r;
+}
+
 static void free_transfer(struct transfer *t)
 {
   curl_slist_free_all(t->headers);
@@ -503,13 +523,14 @@ static void free_transfer(struct transfer *t)
 }
 
 /* { url; fd option (None: keep in memory); pos; stop (last byte or -1); ranged;
-     validator; limit; agent }; a slot or -1 */
+     validator; limit; agent; post; headers; local; stream }; a slot or -1 */
 value tn_curl_start(value req)
 {
   CAMLparam1(req);
-  int i;
+  int i, local;
   struct transfer *t;
   CURL *h;
+  value l;
   for (i = 0; i < SLOTS && slots[i]; i++) ;
   if (i == SLOTS || !(t = calloc(1, sizeof *t))) CAMLreturn(Val_int(-1));
   if (!(h = curl_easy_init())) { free(t); CAMLreturn(Val_int(-1)); }
@@ -518,6 +539,8 @@ value tn_curl_start(value req)
   t->pos = Int64_val(Field(req, 2));
   t->end = Int64_val(Field(req, 3));
   t->ranged = Bool_val(Field(req, 4));
+  local = Bool_val(Field(req, 10));
+  t->stream = Bool_val(Field(req, 11));
   t->first = 1;
   t->total = t->length = t->range_start = -1;
   curl_easy_setopt(h, CURLOPT_URL, String_val(Field(req, 0)));
@@ -534,16 +557,35 @@ value tn_curl_start(value req)
   curl_easy_setopt(h, CURLOPT_HEADERFUNCTION, on_header);
   curl_easy_setopt(h, CURLOPT_HEADERDATA, t);
   curl_easy_setopt(h, CURLOPT_WRITEDATA, t);
-  if (t->fd < 0) {
+  for (l = Field(req, 9); Is_block(l); l = Field(l, 1))
+    t->headers = curl_slist_append(t->headers, String_val(Field(l, 0)));
+  if (caml_string_length(Field(req, 8)) > 0) {
+    curl_easy_setopt(h, CURLOPT_POSTFIELDSIZE, (long)caml_string_length(Field(req, 8)));
+    curl_easy_setopt(h, CURLOPT_COPYPOSTFIELDS, String_val(Field(req, 8)));
+    t->headers = curl_slist_append(t->headers, "Expect:");
+  }
+  if (t->fd < 0 && !t->stream) {
     t->max = 4 << 20;
     curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, on_mem_data);
     curl_easy_setopt(h, CURLOPT_TIMEOUT, 60L);
     curl_easy_setopt(h, CURLOPT_ACCEPT_ENCODING, "");
+    if (local) {     /* a device on the LAN: straight to it, and an error has a body too */
+      t->max = 262144;
+      curl_easy_setopt(h, CURLOPT_FOLLOWLOCATION, 0L);
+      curl_easy_setopt(h, CURLOPT_PROXY, "");
+      curl_easy_setopt(h, CURLOPT_FAILONERROR, 0L);
+      curl_easy_setopt(h, CURLOPT_PROTOCOLS_STR, "http");
+      curl_easy_setopt(h, CURLOPT_CONNECTTIMEOUT, 5L);
+      curl_easy_setopt(h, CURLOPT_TIMEOUT, 10L);
+    }
   } else {
-    curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, on_file_data);
+    t->max = STREAM_MAX;
+    curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, t->stream ? on_stream_data : on_file_data);
     curl_easy_setopt(h, CURLOPT_BUFFERSIZE, 131072L);
-    curl_easy_setopt(h, CURLOPT_LOW_SPEED_LIMIT, 1L);
-    curl_easy_setopt(h, CURLOPT_LOW_SPEED_TIME, 45L);
+    if (!t->stream) {   /* a stream may stand still because we do not take it */
+      curl_easy_setopt(h, CURLOPT_LOW_SPEED_LIMIT, 1L);
+      curl_easy_setopt(h, CURLOPT_LOW_SPEED_TIME, 45L);
+    }
     /* one connection per part */
     curl_easy_setopt(h, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
     if (t->ranged) {
@@ -556,8 +598,7 @@ value tn_curl_start(value req)
         char *line = malloc(strlen(v) + 16);
         if (line) {
           sprintf(line, "If-Range: %s", v);
-          t->headers = curl_slist_append(NULL, line);
-          curl_easy_setopt(h, CURLOPT_HTTPHEADER, t->headers);
+          t->headers = curl_slist_append(t->headers, line);
           free(line);
         }
       }
@@ -565,6 +606,7 @@ value tn_curl_start(value req)
     if (Long_val(Field(req, 6)) > 0)
       curl_easy_setopt(h, CURLOPT_MAX_RECV_SPEED_LARGE, (curl_off_t)Long_val(Field(req, 6)));
   }
+  if (t->headers) curl_easy_setopt(h, CURLOPT_HTTPHEADER, t->headers);
   slots[i] = t;
   if (curl_multi_add_handle(multi, h) != CURLM_OK) {
     slots[i] = NULL;
@@ -603,6 +645,63 @@ value tn_curl_set_limit(value slot, value limit)
   curl_easy_setopt(slots[Int_val(slot)]->h, CURLOPT_MAX_RECV_SPEED_LARGE,
                    (curl_off_t)Long_val(limit));
   return Val_unit;
+}
+
+/* Moves up to [len] bytes of a stream into [buf]; the number of them. */
+value tn_curl_take(value slot, value buf, value ofs, value len)
+{
+  struct transfer *t = slots[Int_val(slot)];
+  size_t n = Long_val(len);
+  if (n > t->len) n = t->len;
+  memcpy(Bytes_val(buf) + Long_val(ofs), t->mem, n);
+  t->len -= n;
+  memmove(t->mem, t->mem + n, t->len);
+  if (t->paused && STREAM_MAX - t->len >= 131072) {
+    t->paused = 0;
+    curl_easy_pause(t->h, CURLPAUSE_CONT);
+  }
+  return Val_long(n);
+}
+
+/* The IPv4 address of the default gateway, 4 bytes, or "". */
+value tn_gateway(value unit)
+{
+  CAMLparam0();
+  CAMLlocal1(r);
+  int mib[6] = { CTL_NET, PF_ROUTE, 0, AF_INET, NET_RT_FLAGS, RTF_GATEWAY };
+  size_t len = 0;
+  char *b = NULL, *p;
+  r = caml_copy_string("");
+  if (sysctl(mib, 6, NULL, &len, NULL, 0) == 0 && len > 0 && (b = malloc(len + 4096))) {
+    len += 4096;
+    if (sysctl(mib, 6, b, &len, NULL, 0) != 0) len = 0;
+    for (p = b; p + sizeof(struct rt_msghdr) <= b + len;) {
+      struct rt_msghdr *m = (struct rt_msghdr *)p;
+      struct sockaddr_in *dst = NULL, *gw = NULL;
+      char *a = (char *)(m + 1), *stop = p + m->rtm_msglen;
+      int i;
+      if (m->rtm_msglen == 0 || stop > b + len) break;
+      for (i = 0; i < RTAX_MAX && a + 2 <= stop; i++) {
+        struct sockaddr *s = (struct sockaddr *)a;
+        if (!(m->rtm_addrs & (1 << i))) continue;
+        if (i == RTAX_DST) dst = (struct sockaddr_in *)s;
+        if (i == RTAX_GATEWAY) gw = (struct sockaddr_in *)s;
+        a += s->sa_len > 0 ? ((s->sa_len + 3) & ~3) : 4;
+      }
+      if (dst && gw && (dst->sin_len < 8 || dst->sin_addr.s_addr == 0) && gw->sin_family == AF_INET
+          && (char *)gw + 8 <= stop && (m->rtm_flags & RTF_UP)
+#ifdef RTF_IFSCOPE
+          && !(m->rtm_flags & RTF_IFSCOPE)
+#endif
+      ) {
+        r = caml_alloc_initialized_string(4, (char *)&gw->sin_addr);
+        break;
+      }
+      p = stop;
+    }
+  }
+  free(b);
+  CAMLreturn(r);
 }
 
 static value str(const char *s) { return caml_copy_string(s ? s : ""); }

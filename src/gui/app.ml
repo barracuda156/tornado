@@ -7,6 +7,7 @@ module B = Bencode
 let views : Ipc.view array ref = ref [||]
 let settings = ref None
 let free = ref (-1L)
+let port_note = ref ""
 let window = ref nil
 let table = ref nil
 let status_left = ref nil
@@ -64,6 +65,7 @@ let on_list v =
   let l = Array.of_list (List.map Ipc.view_of_b (B.list "items" v)) in
   let old = !views in
   free := B.int64_or (-1L) "free" v;
+  port_note := B.str_or "" "portnote" v;
   if l <> old
   then (
     let ids a = Array.map (fun (v : Ipc.view) -> v.id) a in
@@ -229,11 +231,27 @@ let clicked () =
      | `Row -> ())
 ;;
 
+type prefs =
+  { p_window : Objc.object_t
+  ; p_dir : Objc.object_t
+  ; p_down : Objc.object_t
+  ; p_up : Objc.object_t
+  ; p_port : Objc.object_t
+  ; p_ratio : Objc.object_t
+  ; p_active : Objc.object_t
+  ; p_ask : Objc.object_t
+  ; p_crypt : Objc.object_t
+  ; p_map : Objc.object_t
+  ; p_note : Objc.object_t
+  }
+
+let prefs : prefs option ref = ref None
 (* ---- what the engine says, continued ---- *)
 
 let on_event v =
   match B.str_or "" "ev" v with
-  | "list" -> restarts := 0; on_list v; Inspector.follow (selection ()); Files.follow !views; Files.tick ()
+  | "list" -> restarts := 0; on_list v; Inspector.follow (selection ()); Files.follow !views; Files.tick ();
+    Option.iter (fun p -> call1 p.p_note "setStringValue:" (str !port_note)) !prefs
   | "detail" -> Inspector.answer v
   | "files" -> Files.on_files v
   | "fstat" -> Files.on_state v
@@ -272,24 +290,11 @@ let poll () =
 
 (* ---- preferences ---- *)
 
-type prefs =
-  { p_window : Objc.object_t
-  ; p_dir : Objc.object_t
-  ; p_down : Objc.object_t
-  ; p_up : Objc.object_t
-  ; p_port : Objc.object_t
-  ; p_ratio : Objc.object_t
-  ; p_active : Objc.object_t
-  ; p_ask : Objc.object_t
-  ; p_crypt : Objc.object_t
-  }
-
-let prefs : prefs option ref = ref None
 let ratios = [ "Do not seed", 0; "Until ratio 1", 100; "Until ratio 2", 200; "Until ratio 3", 300; "Forever", -1 ]
 let encryption = [ "Never"; "When a peer wants it"; "Whenever possible"; "Always; no other peers" ]
 
 let make_prefs target =
-  let rows = 8 in
+  let rows = 9 in
   let height = 66. +. (34. *. float_of_int rows) in
   let win = make_window "Preferences" 460. height 3 in
   let content = get win "contentView" in
@@ -328,12 +333,14 @@ let make_prefs target =
   ignore (add (label "(0: no limit)" 246. (y 5 +. 3.) 180.));
   let port = add (field 170. (y 7) 70. 22.) in
   ignore (add (label "used after a restart" 246. (y 7 +. 3.) 180.));
+  let map = add (check "Ask the router to open it" 168. (y 8 +. 12.) 280.) in
+  let note = add (label ~small:true "" 170. (y 8 -. 6.) 280.) in
   let ok = add (button target "Save" "savePreferences:" 362. 12. 86.) in
   call1 ok "setKeyEquivalent:" (str "\r");
   let cancel = add (button target "Cancel" "closePreferences:" 274. 12. 86.) in
   call1 cancel "setKeyEquivalent:" (str "\027");
   call win "center";
-  { p_window = win; p_dir = dir; p_down = down; p_up = up; p_port = port; p_ratio = ratio; p_active = active; p_ask = ask; p_crypt = crypt }
+  { p_window = win; p_dir = dir; p_down = down; p_up = up; p_port = port; p_ratio = ratio; p_active = active; p_ask = ask; p_crypt = crypt; p_map = map; p_note = note }
 ;;
 
 let show_prefs target =
@@ -349,6 +356,7 @@ let show_prefs target =
     set p.p_active (string_of_int s.active);
     int_ p.p_ask "setState:" (Bool.to_int s.ask);
     int_ p.p_crypt "selectItemAtIndex:" s.crypt;
+    int_ p.p_map "setState:" (Bool.to_int s.map);
     let rec index i = function [] -> 2 | (_, r) :: l -> if r = s.ratio then i else index (i + 1) l in
     int_ p.p_ratio "selectItemAtIndex:" (index 0 ratios);
     call1 p.p_window "makeKeyAndOrderFront:" nil
@@ -366,7 +374,8 @@ let save_prefs () =
       ; port = num p.p_port s.port
       ; ratio = snd (List.nth ratios (max 0 (get_int p.p_ratio "indexOfSelectedItem")))
       ; active = num p.p_active s.active; ask = get_int p.p_ask "state" = 1
-      ; crypt = max 0 (get_int p.p_crypt "indexOfSelectedItem") }
+      ; crypt = max 0 (get_int p.p_crypt "indexOfSelectedItem")
+      ; map = get_int p.p_map "state" = 1 }
     in
     if Sys.file_exists s.dir && Sys.is_directory s.dir
     then (

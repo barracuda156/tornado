@@ -271,9 +271,8 @@ and launch t p =
     p.seen <- false;
     p.slot
     <- Curl.start
-         { url = t.url; fd = Some fd; pos = p.from; stop = p.stop; ranged
-         ; validator = (if p.from > 0L || t.mode = Many then t.validator else ""); limit = !share
-         ; agent = Curl.agent }
+         { (Curl.request t.url) with fd = Some fd; pos = p.from; stop = p.stop; ranged
+         ; validator = (if p.from > 0L || t.mode = Many then t.validator else ""); limit = !share }
          (finished t p);
     if p.slot < 0 then p.at <- now () +. 2.
 

@@ -34,7 +34,7 @@ let http url st ev (k : reply -> unit) =
       "%s%cinfo_hash=%s&peer_id=%s&port=%d&uploaded=%Ld&downloaded=%Ld&left=%Ld&compact=1&numwant=%d&key=%08x%s%s"
       url
       (if String.contains url '?' then '&' else '?')
-      (Net.encode st.hash) (Net.encode !Ctx.peer_id) !Ctx.port st.uploaded st.downloaded st.left
+      (Net.encode st.hash) (Net.encode !Ctx.peer_id) (Ctx.announce_port ()) st.uploaded st.downloaded st.left
       (numwant ev) !Ctx.key
       (match ev with
        | Started -> "&event=started" | Completed -> "&event=completed"
@@ -146,7 +146,7 @@ let udp url st ev (k : reply -> unit) =
           Buffer.add_int32_be b 0l;
           Buffer.add_int32_be b (Int32.of_int !Ctx.key);
           Buffer.add_int32_be b (Int32.of_int (numwant ev));
-          Buffer.add_uint16_be b !Ctx.port;
+          Buffer.add_uint16_be b (Ctx.announce_port ());
           (* BEP 41: the path of the URL *)
           let path = if String.length path > 255 then "" else path in
           if path <> "" && path <> "/announce"

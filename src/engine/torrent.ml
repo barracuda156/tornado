@@ -572,7 +572,7 @@ let say_hello t p =
     (Dict
        ([ "m", B.Dict (("ut_metadata", B.Int 1L) :: (if is_private t then [] else [ "ut_pex", B.Int 2L ])); "reqq", Int 500L
         ; "v", Str "Tornado 1.0" ]
-        @ (if !Ctx.port > 0 then [ "p", B.of_int !Ctx.port ] else [])
+        @ (if !Ctx.port > 0 then [ "p", B.of_int (Ctx.announce_port ()) ] else [])
         @ (if complete t then [ "upload_only", B.Int 1L ] else [])
         @ match t.info with
           | Some i -> [ "metadata_size", B.of_int (String.length i.raw) ]

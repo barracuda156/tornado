@@ -7,6 +7,10 @@ type req =
   ; validator : string
   ; limit : int                   (* bytes per second, 0: none *)
   ; agent : string
+  ; post : string                 (* "": GET *)
+  ; headers : string list
+  ; local : bool                  (* a device on the LAN: no proxy, no redirect, errors have a body *)
+  ; stream : bool                 (* the body is taken with [take] as it comes *)
   }
 
 type info =
@@ -35,6 +39,7 @@ external set_end : int -> int64 -> unit = "tn_curl_set_end"
 external set_limit : int -> int -> unit = "tn_curl_set_limit" [@@noalloc]
 external info : int -> info = "tn_curl_info"
 external body : int -> string = "tn_curl_body"
+external take : int -> Bytes.t -> int -> int -> int = "tn_curl_take" [@@noalloc]
 external next_done : unit -> int = "tn_curl_next_done"
 
 let agent = "Tornado/1.0"
@@ -54,12 +59,13 @@ let cancel s =
     free_ s)
 ;;
 
+let request url =
+  { url; fd = None; pos = 0L; stop = -1L; ranged = false; validator = ""; limit = 0; agent; post = ""
+  ; headers = []; local = false; stream = false }
+;;
+
 let get url k =
-  let s =
-    start
-      { url; fd = None; pos = 0L; stop = -1L; ranged = false; validator = ""; limit = 0; agent }
-      k
-  in
+  let s = start (request url) k in
   if s < 0 then Sys_.log "too many transfers: %s" url;
   s
 ;;

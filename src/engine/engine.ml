@@ -468,6 +468,16 @@ let init ~save_dir ~settings =
            | W w -> w.dir = dir && w.phase <> Web.Done && low w.name = low name)
          !entries);
   T.done_cb := on_torrent_done;
+  Portmap.changed
+  := (fun () ->
+       List.iter
+         (fun e ->
+           match e.item with
+           | T ({ phase = Running | Meta; _ } as t) ->
+             List.iter (fun (x : Tracker.tier) -> x.at <- 0.) t.tiers;
+             t.next_dht <- 0.
+           | _ -> ())
+         !entries);
   T.choose_cb := (fun t -> !emit (Choose (hex t.hash)));
   Web.done_cb := on_web_done;
   listen settings.port
@@ -518,6 +528,7 @@ let tick dt =
   List.iter (fun e -> match e.item with T t -> T.tick t dt | W w -> Web.tick w dt) !entries;
   Tracker.udp_tick ();
   Dht.tick ();
+  Portmap.tick ();
   schedule ();
   keep_awake
     (List.exists
@@ -545,6 +556,7 @@ let step () =
   Loop.once ms;
   Curl.pump ();
   T.pump_powers ();
+  Portmap.step ();
   (match check with
    | Some (t, c) -> (match t.phase with Checking c' when c' == c -> T.check_step t c (now () +. 0.03) | _ -> ())
    | None -> ());
@@ -561,7 +573,8 @@ let step () =
 
 (* tell the trackers, write everything out, and return when it is on the disk *)
 let shutdown () =
-  let trackers = ref 0 and syncs = ref 0 in
+  let trackers = ref 0 and syncs = ref 0 and maps = ref 0 in
+  if Portmap.stop (fun () -> decr maps) then incr maps;
   List.iter
     (fun e ->
       match e.item with
@@ -590,9 +603,10 @@ let shutdown () =
   save_dht ();
   keep_awake false;
   let limit = now () +. 3. in
-  while !syncs > 0 || (!trackers > 0 && now () < limit) do
+  while !syncs > 0 || ((!trackers > 0 || !maps > 0) && now () < limit) do
     Loop.once 100;
     Curl.pump ();
+    Portmap.step ();
     Tracker.udp_tick ()
   done
 ;;

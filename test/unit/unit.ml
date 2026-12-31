@@ -341,8 +341,50 @@ let encryption () =
   Printf.printf "a modular power takes %.2f ms\n" ((Sys_.now () -. t) *. 10.)
 ;;
 
+let router () =
+  let module P = Portmap in
+  let un = M.unhex in
+  check "map" (P.pmp_map ~port:51413 ~suggest:51414 ~life:3600 = un "00020000c8d5c8d600000e10");
+  let r s = P.pmp_reply ~port:51413 (un s) in
+  check "granted" (r "0082000000000010c8d5c8d600000e10" = Granted (51414, 3600));
+  check "a short lease" (r "0082000000000010c8d5c8d500000004" = Granted (51413, 120));
+  check "an endless lease" (r "0082000000000010c8d5c8d5ffffffff" = Granted (51413, 3600));
+  check "refused" (r "0082000200000010c8d5000000000000" = Refused 2 && r "0082000100000010" = Refused 1);
+  List.iter (fun s -> check ("junk " ^ s) (r s = Junk))
+    [ ""; "00"; "0082"; "0082000000000010c8d6c8d600000e10"; "0081000000000010c8d5c8d600000e10"; "0082000000000010c8d5c8d600000e1000" ];
+  let gw = "192.168.1.1" in
+  check "address" (P.on_gateway gw "http://192.168.1.1:5000/a/b?c" = Some ("http://192.168.1.1:5000", "/a/b?c"));
+  check "no port" (P.on_gateway gw "HTTP://192.168.1.1" = Some ("http://192.168.1.1:80", "/"));
+  List.iter (fun u -> check ("refuses " ^ u) (P.on_gateway gw u = None))
+    [ "http://192.168.1.10/"; "http://192.168.1.1.evil.org/"; "http://192.168.1.1@evil.org/"; "https://192.168.1.1/"; "http://192.168.1.1:99999/"
+    ; "http://192.168.1.1:x/"; "http://192.168.1.1/a b"; "http:///"; ""; "http://192.168.1.1/" ^ String.make 600 'a' ];
+  let reply = "HTTP/1.1 200 OK\r\nST: x\r\nlocation:  http://192.168.1.1:80/d.xml \r\n\r\n" in
+  check "location" (P.location gw reply = Some "http://192.168.1.1:80/d.xml");
+  check "another host" (P.location "192.168.1.2" reply = None);
+  check "not a reply" (P.location gw ("NOTIFY" ^ reply) = None && P.location gw "" = None && P.location gw "HTTP/1.1 404 No\r\nLOCATION: http://192.168.1.1/\r\n" = None);
+  let service k c = Printf.sprintf "<service><serviceType>urn:schemas-upnp-org:service:%s</serviceType><controlURL>%s</controlURL></service>" k c in
+  let d l = "<root><device><deviceList><device><serviceList>" ^ String.concat "\n" l ^ "</serviceList></device></deviceList></device></root>" in
+  let from = "http://192.168.1.1:5000/igd/d.xml" in
+  let get x = List.map (fun (s : P.service) -> s.control, String.sub s.kind 29 (String.length s.kind - 29)) (P.services gw ~from x) in
+  check "services in order"
+    (get (d [ service "Layer3Forwarding:1" "/x"; service "WANPPPConnection:1" "/p"; service "WANIPConnection:1" "/c?a=1&amp;b=2" ])
+     = [ "http://192.168.1.1:5000/c?a=1&b=2", "WANIPConnection:1"; "http://192.168.1.1:5000/p", "WANPPPConnection:1" ]);
+  check "beside" (get (d [ service "WANIPConnection:1" "ctl" ]) = [ "http://192.168.1.1:5000/igd/ctl", "WANIPConnection:1" ]);
+  check "URLBase" (get ("<URLBase>http://192.168.1.1:80/</URLBase>" ^ d [ service "WANIPConnection:1" "ctl" ]) = [ "http://192.168.1.1:80/ctl", "WANIPConnection:1" ]);
+  check "a foreign base is not used" (get ("<URLBase>http://10.0.0.1/</URLBase>" ^ d [ service "WANIPConnection:1" "/c" ]) = [ "http://192.168.1.1:5000/c", "WANIPConnection:1" ]);
+  check "a foreign control address" (get (d [ service "WANIPConnection:1" "http://10.0.0.1/c" ]) = []);
+  let whole = d [ service "WANIPConnection:1" "/c" ] in
+  for n = 0 to String.length whole - 1 do ignore (get (String.sub whole 0 n)) done;
+  check "deep and useless" (get (String.concat "" (List.init 20000 (fun _ -> "<service>"))) = []);
+  check "soap"
+    (P.soap "urn:schemas-upnp-org:service:WANIPConnection:1" "DeletePortMapping" (P.delete_args 7)
+     = "<?xml version=\"1.0\"?>\n<s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"><s:Body><u:DeletePortMapping xmlns:u=\"urn:schemas-upnp-org:service:WANIPConnection:1\"><NewRemoteHost></NewRemoteHost><NewExternalPort>7</NewExternalPort><NewProtocol>TCP</NewProtocol></u:DeletePortMapping></s:Body></s:Envelope>\n");
+  check "private" (List.for_all P.private_ip [ "10.0.0.1"; "172.16.0.1"; "172.31.9.9"; "192.168.0.1"; "100.64.0.1" ]);
+  check "public" (not (List.exists P.private_ip [ "8.8.8.8"; "172.32.0.1"; "192.169.0.1"; "100.128.0.1"; ""; "10.0.0" ]))
+;;
+
 let () =
   let files () = let i = geometry () in chosen i; priorities i in
-  List.iter (fun f -> f ()) [ bencode; metainfo; magnets; sha; network; storage; names; messages; specs; files; encryption ];
+  List.iter (fun f -> f ()) [ bencode; metainfo; magnets; sha; network; storage; names; messages; specs; files; encryption; router ];
   if !failed > 0 then exit 1 else print_endline "all passed"
 ;;

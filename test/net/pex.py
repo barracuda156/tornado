@@ -47,7 +47,7 @@ try:
     urllib.request.urlopen("http://127.0.0.1:17000/announce?info_hash=%s&port=17501&left=1&event=started" % urllib.parse.quote(h)).read()
     env = dict(os.environ, HOME=os.path.abspath("home"))
     subprocess.run(["rm", "-rf", "home"]); os.mkdir("home")
-    t = subprocess.Popen([sys.argv[1], "-s", "--listen", "127.0.0.1", "--no-dht", "-p", "17502", "-d", "seed", "small.torrent"], env=env, stdout=subprocess.DEVNULL)
+    t = subprocess.Popen([sys.argv[1], "-s", "--crypt", "allowed", "--listen", "127.0.0.1", "--no-dht", "-p", "17502", "-d", "seed", "small.torrent"], env=env, stdout=subprocess.DEVNULL)
     a, b, c = [], [], []
     s1, _ = srv.accept()
     threading.Thread(target=talk, args=(s1, b"AAAA", 0, a), daemon=True).start()

@@ -58,7 +58,8 @@ let service dir =
         (Dict
            [ "ev", Str "list"
            ; "items", List (List.map (fun e -> Ipc.view_to_b (Engine.view e)) !Engine.entries)
-           ; "free", Int (Sys_.free_space !Ctx.settings.dir) ])
+           ; "free", Int (Sys_.free_space !Ctx.settings.dir)
+           ; "port", B.of_int (Ctx.announce_port ()); "portnote", Str !Portmap.note ])
   in
   let tell_settings () = send (Dict [ "ev", Str "settings"; "s", Ipc.settings_to_b !Ctx.settings ]) in
   let problem ?title s =
@@ -363,6 +364,12 @@ let run dir seed check pick sources =
 let () =
   let dir = ref "." and seed = ref false and check = ref false and engine = ref false in
   let state = ref support and sources = ref [] and pick = ref [] and list = ref false in
+  let gateway s =
+    match String.split_on_char ':' s with
+    | [ ip; a; b ] when int_of_string_opt a <> None && int_of_string_opt b <> None ->
+      Ctx.gateway := Some (ip, int_of_string a, int_of_string b)
+    | _ -> raise (Arg.Bad "--gateway needs ADDRESS:PORT:PORT")
+  in
   let choose s =
     match Metainfo.parse_files s with
     | l -> pick := l
@@ -387,6 +394,8 @@ let () =
                 s := { !s with crypt = (match x with "off" -> 0 | "allowed" -> 1 | "preferred" -> 2 | _ -> 3) } )
         , "  encrypted connections to peers (default: preferred)" )
       ; "--no-dht", Arg.Clear Ctx.dht, "  ask only the trackers for peers"
+      ; "--no-map", Arg.Unit (fun () -> s := { !s with map = false }), "  do not ask the router to open the port"
+      ; "--gateway", Arg.String gateway, ""
       ; "-v", Arg.Set Sys_.verbose, "  write a log to stderr"
       ; "--engine", Arg.Set engine, "  serve the Tornado app on stdin and stdout"
       ; "--state", Arg.Set_string state, "DIR  where --engine keeps its state" ]

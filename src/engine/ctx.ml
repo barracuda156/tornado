@@ -6,6 +6,9 @@ let settings = ref { Ipc.defaults with dir = "." }
 let peer_id = ref ""
 let key = ref 0
 let port = ref 0           (* where we really listen; 0: nowhere *)
+let ext_port = ref 0       (* what the router made of it; 0: nothing *)
+let announce_port () = if !ext_port > 0 then !ext_port else !port
+let gateway : (string * int * int) option ref = ref None  (* for tests: address, NAT-PMP and SSDP ports *)
 let boot = ref 0L
 let down = Sys_.Limit.create ()
 let up = Sys_.Limit.create ()
