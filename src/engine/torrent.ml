@@ -50,6 +50,9 @@ and peer =
   ; mutable fast : bool
   ; mutable ext : bool
   ; mutable x_meta : int     (* the peer's number for ut_metadata, 0: none *)
+  ; mutable x_pex : int      (* the same for ut_pex *)
+  ; pex_sent : (string * int, unit) Hashtbl.t
+  ; mutable pex_next : float
   ; mutable x_size : int     (* the size of the metadata, as it says *)
   ; meta : Buffer.t          (* the metadata so far, all from this peer *)
   ; mutable meta_req : float (* a piece was asked for at, 0: none *)
@@ -661,6 +664,7 @@ let on_extended t p b o n =
     then (
       let m = Option.value (B.get "m" v) ~default:(B.Dict []) in
       p.x_meta <- B.int_or 0 "ut_metadata" m land 255;
+      p.x_pex <- B.int_or 0 "ut_pex" m land 255;
       (match B.int "reqq" v with Some q -> p.depth <- max 1 (min 500 q) | None -> ());
       (match B.int "p" v with
        | Some port when p.incoming && port < 65536 && p.cand = None ->
@@ -695,6 +699,53 @@ let on_extended t p b o n =
     then (
       List.iter (add_peer t) (Net.peers 4 (B.str_or "" "added" v));
       List.iter (add_peer t) (Net.peers 16 (B.str_or "" "added6" v)))
+;;
+
+(* where others can reach a peer; unknown when it dialed us and did not say *)
+let address p =
+  match p.cand with
+  | Some c -> Some (c.c_ip, c.c_port)
+  | None -> if p.incoming then None else Some (p.ip, p.port)
+;;
+
+(* BEP 11: what changed among our peers since the last message, once a minute *)
+let send_pex t p n =
+  p.pex_next <- n +. 60.;
+  let here = Hashtbl.create 64 in
+  List.iter
+    (fun q ->
+      match address q with
+      | Some a when q != p && q.stage = Open -> Hashtbl.replace here a q
+      | _ -> ())
+    t.peers;
+  let first l = List.filteri (fun i _ -> i < 50) l in
+  let fresh = first (Hashtbl.fold (fun a q l -> if Hashtbl.mem p.pex_sent a then l else (a, q) :: l) here []) in
+  let gone = first (Hashtbl.fold (fun a () l -> if Hashtbl.mem here a then l else a :: l) p.pex_sent []) in
+  List.iter (fun (a, _) -> Hashtbl.replace p.pex_sent a ()) fresh;
+  List.iter (Hashtbl.remove p.pex_sent) gone;
+  let of_size n l = List.filter (fun ((ip, _), _) -> String.length ip = n) l in
+  let compact l =
+    String.concat "" (List.map (fun ((ip, port), _) -> Printf.sprintf "%s%c%c" ip (Char.chr (port lsr 8)) (Char.chr (port land 255))) l)
+  in
+  (* 2: a seed, 16: we could dial it *)
+  let flags l =
+    String.concat ""
+      (List.map
+         (fun (_, q) ->
+           let seed = q.nbits = npieces t in
+           String.make 1 (Char.chr ((if seed then 2 else 0) lor if q.incoming then 0 else 16)))
+         l)
+  in
+  let gone = List.map (fun a -> a, ()) gone in
+  let part key l = if l = [] then [] else [ key, B.Str (compact l) ] in
+  let added key l = if l = [] then [] else [ key, B.Str (compact l); key ^ ".f", Str (flags l) ] in
+  if fresh <> [] || gone <> []
+  then
+    extended p p.x_pex
+      (Dict
+         (added "added" (of_size 4 fresh) @ added "added6" (of_size 16 fresh)
+          @ part "dropped" (of_size 4 gone) @ part "dropped6" (of_size 16 gone)))
+      ""
 ;;
 
 (* ---- serving ---- *)
@@ -823,7 +874,7 @@ let opened t p =
   then
     extended p 0
       (Dict
-         ([ "m", B.Dict [ "ut_metadata", Int 1L; "ut_pex", Int 2L ]; "reqq", Int 500L
+         ([ "m", B.Dict (("ut_metadata", B.Int 1L) :: (if is_private t then [] else [ "ut_pex", B.Int 2L ])); "reqq", Int 500L
           ; "v", Str "Tornado 1.0" ]
           @ (if !Ctx.port > 0 then [ "p", B.of_int !Ctx.port ] else [])
           @ match t.info with
@@ -958,7 +1009,7 @@ let make_peer fd ip port ~incoming tor cand =
   let p =
     { fd; ip; port; incoming; since = n; src = None; inb = Buf.create 2048; outb = Buf.create 512
     ; chunk = 2048; stage = (if incoming then Shaking else Connecting); tor; cand; pid = ""
-    ; fast = false; ext = false; x_meta = 0; x_size = 0; meta = Buffer.create 0
+    ; fast = false; ext = false; x_meta = 0; x_pex = 0; pex_sent = Hashtbl.create 1; pex_next = n +. 5.; x_size = 0; meta = Buffer.create 0
     ; meta_req = 0.; meta_from = 0.; meta_next = 0.; choked = true; choking = true
     ; interested = false; wants = false; bits = Bytes.empty; nbits = 0; useful = 0
     ; early = { e_bits = ""; e_all = false; e_have = [] }; reqs = []; nreqs = 0
@@ -1240,7 +1291,9 @@ let tick t dt =
               List.iter (fun r -> msg p 8 [ r.a.index; r.blk * block; block_size r.a r.blk ]) l;
               if p.snubbed && n -. p.last_block > 4. *. limit then close p "sends nothing"
               else p.snubbed <- true);
-            if p.stage = Open then fill t p)
+            if p.stage = Open then fill t p;
+            if p.stage = Open && p.x_pex > 0 && n >= p.pex_next && t.info <> None && not (is_private t)
+            then send_pex t p n)
         | Closed -> ())
       t.peers;
     if n >= t.next_choke then (t.next_choke <- n +. 10.; rechoke t);
